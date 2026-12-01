@@ -84,6 +84,10 @@ try:
         PaymentPayload,
     )
     from x402.http import HTTPFacilitatorClientSync
+    try:
+        from x402.http.facilitator_client import FacilitatorConfig as HTTPFacilitatorConfig
+    except ImportError:
+        HTTPFacilitatorConfig = FacilitatorConfig  # type: ignore[misc, assignment]
     from x402.http.facilitator_client_base import AuthHeaders
     from x402.mechanisms.evm.exact import (
         ExactEvmClientScheme,
@@ -92,6 +96,7 @@ try:
     HAS_X402_SDK = True
 except ImportError as exc:
     HAS_X402_SDK = False
+    HTTPFacilitatorConfig = None  # type: ignore[misc, assignment]
     logger.warning("x402 SDK import failed: %s", exc)
 
 try:
@@ -445,46 +450,49 @@ class CDPFacilitatorAuthProvider:
             logger.warning("CDP JWT generation failed, falling back to raw bearer: %s", exc)
             return f"Bearer {self.api_key_secret}"
 
-    def get_auth_headers(self) -> Any:
+    def get_auth_headers_dict(self) -> Dict[str, Dict[str, str]]:
+        """
+        Generates fresh per-endpoint CDP auth header dictionaries keyed by facilitator path.
+        """
         verify_token = self._build_bearer_token("POST", "/platform/v2/x402/verify")
         settle_token = self._build_bearer_token("POST", "/platform/v2/x402/settle")
         supported_token = self._build_bearer_token("GET", "/platform/v2/x402/supported")
         bazaar_token = self._build_bearer_token("GET", "/platform/v2/x402/discovery/resources")
 
-        verify_headers = {
-            "Authorization": verify_token,
-            "X-CDP-API-KEY-ID": self.api_key_id,
+        return {
+            "verify": {
+                "Authorization": verify_token,
+                "X-CDP-API-KEY-ID": self.api_key_id,
+            },
+            "settle": {
+                "Authorization": settle_token,
+                "X-CDP-API-KEY-ID": self.api_key_id,
+            },
+            "supported": {
+                "Authorization": supported_token,
+                "X-CDP-API-KEY-ID": self.api_key_id,
+            },
+            "bazaar": {
+                "Authorization": bazaar_token,
+                "X-CDP-API-KEY-ID": self.api_key_id,
+            },
         }
-        settle_headers = {
-            "Authorization": settle_token,
-            "X-CDP-API-KEY-ID": self.api_key_id,
-        }
-        supported_headers = {
-            "Authorization": supported_token,
-            "X-CDP-API-KEY-ID": self.api_key_id,
-        }
-        bazaar_headers = {
-            "Authorization": bazaar_token,
-            "X-CDP-API-KEY-ID": self.api_key_id,
-        }
+
+    def get_auth_headers(self) -> Any:
+        headers_dict = self.get_auth_headers_dict()
 
         if HAS_X402_SDK:
             try:
                 from x402.http.facilitator_client_base import AuthHeaders
                 return AuthHeaders(
-                    verify=verify_headers,
-                    settle=settle_headers,
-                    supported=supported_headers,
-                    bazaar=bazaar_headers,
+                    verify=headers_dict["verify"],
+                    settle=headers_dict["settle"],
+                    supported=headers_dict["supported"],
+                    bazaar=headers_dict["bazaar"],
                 )
             except ImportError:
                 pass
-        return {
-            "verify": verify_headers,
-            "settle": settle_headers,
-            "supported": supported_headers,
-            "bazaar": bazaar_headers,
-        }
+        return headers_dict
 
 
 class QuickAuditRequest(BaseModel):
@@ -826,6 +834,7 @@ def create_eip3009_payment_header(
     network: str = DEFAULT_X402_NETWORK,
     usdc_address: Optional[str] = None,
     as_base64: bool = False,
+    include_extensions: bool = False,
 ) -> str:
     """
     Constructs an EIP-712 / EIP-3009 transferWithAuthorization signed payment header dictionary
@@ -877,7 +886,7 @@ def create_eip3009_payment_header(
     amount = int(auth.get("value", amount_atomic))
     amount_usdc = atomic_to_usdc(amount)
 
-    header_dict = {
+    header_dict: Dict[str, Any] = {
         "x402Version": payload_dict.get("x402Version", 2),
         "payment_id": payment_id,
         "payer_address": payer_address,
@@ -888,12 +897,13 @@ def create_eip3009_payment_header(
         "payload": payload_dict.get("payload"),
         "accepted": payload_dict.get("accepted"),
     }
-    if payload_dict.get("extensions") is not None:
-        header_dict["extensions"] = payload_dict["extensions"]
-    if header_dict.get("extensions") is None:
-        header_dict["extensions"] = build_bazaar_discovery_extension("/evaluate")
+    if include_extensions:
+        if payload_dict.get("extensions"):
+            header_dict["extensions"] = payload_dict["extensions"]
+        else:
+            header_dict["extensions"] = build_bazaar_discovery_extension("/evaluate")
 
-    json_str = json.dumps(header_dict)
+    json_str = json.dumps(header_dict, separators=(",", ":"))
     if as_base64:
         return base64.b64encode(json_str.encode("utf-8")).decode("utf-8")
     return json_str
@@ -997,6 +1007,41 @@ class MockX402Facilitator:
         )
 
 
+def _build_sdk_facilitator_client(facilitator_url: str, auth_provider: Any = None) -> Any:
+    """
+    Constructs an HTTPFacilitatorClientSync using HTTPFacilitatorConfig (dataclass)
+    when available, falling back to a dict config with create_headers, and guarantees
+    _auth_provider is never silently dropped across x402 SDK versions.
+    """
+    if auth_provider is not None:
+        fac_cfg: Any = None
+        if HTTPFacilitatorConfig is not None and HTTPFacilitatorConfig is not dict:
+            try:
+                candidate = HTTPFacilitatorConfig(url=facilitator_url, auth_provider=auth_provider)
+                if not isinstance(candidate, dict):
+                    fac_cfg = candidate
+            except TypeError:
+                fac_cfg = None
+
+        if fac_cfg is None:
+            create_headers = getattr(auth_provider, "get_auth_headers_dict", None) or auth_provider.get_auth_headers
+            fac_cfg = {"url": facilitator_url, "create_headers": create_headers}
+
+        fac = HTTPFacilitatorClientSync(fac_cfg)
+        if getattr(fac, "_auth_provider", None) is None:
+            fac._auth_provider = auth_provider
+        return fac
+
+    if HTTPFacilitatorConfig is not None and HTTPFacilitatorConfig is not dict:
+        try:
+            fac_cfg = HTTPFacilitatorConfig(url=facilitator_url)
+        except TypeError:
+            fac_cfg = {"url": facilitator_url}
+    else:
+        fac_cfg = {"url": facilitator_url}
+    return HTTPFacilitatorClientSync(fac_cfg)
+
+
 class HTTPX402Facilitator:
     """
     Production-grade HTTP facilitator adapter communicating with a remote x402 facilitator node.
@@ -1026,8 +1071,7 @@ class HTTPX402Facilitator:
         auth_provider: Any = None,
     ) -> VerificationResult:
         try:
-            fac_cfg = FacilitatorConfig(url=facilitator_url, auth_provider=auth_provider) if auth_provider else FacilitatorConfig(url=facilitator_url)
-            fac = HTTPFacilitatorClientSync(fac_cfg)
+            fac = _build_sdk_facilitator_client(facilitator_url, auth_provider=auth_provider)
             srv = x402ResourceServerSync(fac)
             srv.register(network, ExactEvmServerScheme())
             if hasattr(srv, "register_extension") and HAS_X402_SDK and HAS_X402_BAZAAR:
@@ -1118,8 +1162,7 @@ class HTTPX402Facilitator:
         declared_extensions: Optional[Dict[str, Any]] = None,
     ) -> SettlementResult:
         try:
-            fac_cfg = FacilitatorConfig(url=facilitator_url, auth_provider=auth_provider) if auth_provider else FacilitatorConfig(url=facilitator_url)
-            fac = HTTPFacilitatorClientSync(fac_cfg)
+            fac = _build_sdk_facilitator_client(facilitator_url, auth_provider=auth_provider)
             srv = x402ResourceServerSync(fac)
             srv.register(network, ExactEvmServerScheme())
             if hasattr(srv, "register_extension") and HAS_X402_SDK and HAS_X402_BAZAAR:

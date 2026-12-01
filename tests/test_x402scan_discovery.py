@@ -894,3 +894,47 @@ class TestProductionPayoutWalletMigration:
         res = await server.read_resource("web3://x402/pricing")
         assert res["pay_to_address"] == self.NEW_PAYOUT_WALLET
         assert DEFAULT_PAY_TO_ADDRESS == self.NEW_PAYOUT_WALLET
+
+
+# =============================================================================
+# 8. CDP Facilitator SDK Auth Wiring & Compact Payment Header Regression
+# =============================================================================
+class TestCDPFactilitatorSDKAuthWiring:
+    """Validates CDP auth header propagation on SDK facilitator clients and compact EIP-3009 headers."""
+
+    def test_sdk_facilitator_client_preserves_cdp_auth_headers_on_supported_verify_settle(
+        self,
+    ):
+        from src.x402_payment import (
+            CDPFacilitatorAuthProvider,
+            CDP_MAINNET_FACILITATOR_URL,
+            _build_sdk_facilitator_client,
+        )
+
+        auth = CDPFacilitatorAuthProvider("test-cdp-key-id", "test-cdp-secret")
+        fac = _build_sdk_facilitator_client(
+            CDP_MAINNET_FACILITATOR_URL, auth_provider=auth
+        )
+
+        assert fac._auth_provider is not None
+
+        supported_headers = fac._get_supported_headers()
+        assert "Authorization" in supported_headers
+        assert supported_headers["Authorization"].startswith("Bearer ")
+        assert supported_headers.get("X-CDP-API-KEY-ID") == "test-cdp-key-id"
+
+        assert "Authorization" in fac._get_verify_headers()
+        assert "Authorization" in fac._get_settle_headers()
+
+    def test_create_eip3009_payment_header_is_compact_under_http_header_limit(self):
+        from eth_account import Account
+        from src.x402_payment import create_eip3009_payment_header
+
+        b64_hdr = create_eip3009_payment_header(
+            Account.create(),
+            "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61",
+            5000,
+            network="eip155:8453",
+            as_base64=True,
+        )
+        assert len(b64_hdr) < 2500
