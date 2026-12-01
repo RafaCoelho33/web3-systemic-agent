@@ -1031,7 +1031,7 @@ Connect using MCP specification (`2024-11-05`, `2025-03-26`, `2025-06-18`) via H
   - `resolve_proxy` (boolean, default false): Resolve EIP-1967/1822 proxy implementation ($0.25 tier).
   - `fetch_verified_source` (boolean, default false): Fetch verified Solidity source code ($0.25 tier).
   - `x402_payment_header` (string, optional): Base64 EIP-3009 transfer authorization (or pass `X-PAYMENT` / `PAYMENT-SIGNATURE` HTTP header).
-- **Payment Requirement:** If called without `x402_payment_header` or configured buyer key, returns HTTP 402 with recipient address `0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63` on Base Mainnet (`eip155:8453`).
+- **Payment Requirement:** If called without `x402_payment_header` or configured buyer key, returns HTTP 402 with recipient address `0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61` on Base Mainnet (`eip155:8453`).
 
 ## REST API Integration
 

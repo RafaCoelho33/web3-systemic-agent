@@ -863,3 +863,34 @@ class TestRenderGlamaAndMCPServerCardParity:
                 assert len(data["prompts"]) == 3
                 assert {r["uri"] for r in data["resources"]} == expected_resource_uris
                 assert {p["name"] for p in data["prompts"]} == expected_prompt_names
+
+
+# =============================================================================
+# 7. Production Payout Wallet Migration Regression
+# =============================================================================
+class TestProductionPayoutWalletMigration:
+    """Validates migration to the production payout wallet across /llms-full.txt, MCP, and ERC-8004 defaults."""
+
+    NEW_PAYOUT_WALLET = "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61"
+    OLD_PAYOUT_WALLET = "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63"
+
+    def test_llms_full_txt_uses_new_payout_wallet(self, temp_storage: AgentStorage):
+        app = _build_app(temp_storage)
+        with TestClient(app) as client:
+            resp = client.get("/llms-full.txt")
+            assert resp.status_code == 200
+            assert self.NEW_PAYOUT_WALLET in resp.text
+            assert self.OLD_PAYOUT_WALLET.lower() not in resp.text.lower()
+
+    @pytest.mark.asyncio
+    async def test_mcp_pricing_resource_and_erc8004_default_use_new_payout_wallet(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        from scripts.register_erc8004_agent import DEFAULT_PAY_TO_ADDRESS
+        from src.mcp_server import Web3SystemicMCPServer
+
+        monkeypatch.delenv("PAY_TO_ADDRESS", raising=False)
+        server = Web3SystemicMCPServer()
+        res = await server.read_resource("web3://x402/pricing")
+        assert res["pay_to_address"] == self.NEW_PAYOUT_WALLET
+        assert DEFAULT_PAY_TO_ADDRESS == self.NEW_PAYOUT_WALLET

@@ -832,7 +832,7 @@ class Web3SystemicMCPServer:
         pay_to = (
             cfg.pay_to_address
             if cfg and getattr(cfg, "pay_to_address", None) and cfg.pay_to_address != DEFAULT_PAY_TO_ADDRESS
-            else os.getenv("PAY_TO_ADDRESS", "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63")
+            else os.getenv("PAY_TO_ADDRESS", "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61")
         )
         price_label = f"${price:.3f}".rstrip("0").rstrip(".")
         return {
@@ -1015,7 +1015,7 @@ class Web3SystemicMCPServer:
             network=os.getenv("X402_NETWORK", "eip155:8453"),
             price_per_eval_usdc=float(os.getenv("X402_PRICE_EVALUATE", "0.015")),
             price_per_deep_audit_usdc=float(os.getenv("X402_PRICE_DEEP_AUDIT", "0.25")),
-            pay_to_address=os.getenv("PAY_TO_ADDRESS", "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63"),
+            pay_to_address=os.getenv("PAY_TO_ADDRESS", "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61"),
         )
 
         async def _run_with_client(client: Any) -> Dict[str, Any]:
@@ -1029,7 +1029,7 @@ class Web3SystemicMCPServer:
                 pay_to = (
                     cfg.pay_to_address
                     if getattr(cfg, "pay_to_address", None) and cfg.pay_to_address != DEFAULT_PAY_TO_ADDRESS
-                    else os.getenv("PAY_TO_ADDRESS", "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63")
+                    else os.getenv("PAY_TO_ADDRESS", "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61")
                 )
                 amount_atomic = usdc_to_atomic(fallback_price)
                 network = getattr(cfg, "network", None) or "eip155:8453"
@@ -1251,7 +1251,7 @@ class Web3SystemicMCPServer:
                 network=os.getenv("X402_NETWORK", "eip155:8453"),
                 price_per_eval_usdc=float(os.getenv("X402_PRICE_EVALUATE", "0.015")),
                 price_per_deep_audit_usdc=float(os.getenv("X402_PRICE_DEEP_AUDIT", "0.25")),
-                pay_to_address=os.getenv("PAY_TO_ADDRESS", "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63"),
+                pay_to_address=os.getenv("PAY_TO_ADDRESS", "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61"),
             )
 
             required_usdc = (
@@ -1426,12 +1426,12 @@ class Web3SystemicMCPServer:
                 price_per_preflight_usdc=float(os.getenv("X402_PRICE_PREFLIGHT", "0.01")),
                 price_per_eval_usdc=float(os.getenv("X402_PRICE_EVALUATE", "0.015")),
                 price_per_deep_audit_usdc=float(os.getenv("X402_PRICE_DEEP_AUDIT", "0.25")),
-                pay_to_address=os.getenv("PAY_TO_ADDRESS", "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63"),
+                pay_to_address=os.getenv("PAY_TO_ADDRESS", "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61"),
             )
             pay_to = (
                 cfg.pay_to_address
                 if getattr(cfg, "pay_to_address", None) and cfg.pay_to_address != DEFAULT_PAY_TO_ADDRESS
-                else os.getenv("PAY_TO_ADDRESS", "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63")
+                else os.getenv("PAY_TO_ADDRESS", "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61")
             )
             return {
                 "protocol": "x402",

@@ -28,7 +28,7 @@ The service is continuously deployed and operational in production on [Render](h
 * **x402 Discovery Metadata:** [`https://web3-systemic-agent.onrender.com/.well-known/x402`](https://web3-systemic-agent.onrender.com/.well-known/x402)
 * **x402 Pricing Tiers:** `0.005 USDC` (`/token/check`) · `0.01 USDC` (`/preflight`) · `0.015 USDC` (`/audit`, `/evaluate`) · `0.25 USDC` (`/audit/deep`) — EIP-3009 Gasless
 * **Default Production Network:** Base Mainnet (`eip155:8453`) & Base Sepolia (`eip155:84532`)
-* **Agent Recipient Wallet (`PAY_TO_ADDRESS`):** [`0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63`](https://basescan.org/address/0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63)
+* **Agent Recipient Wallet (`PAY_TO_ADDRESS`):** [`0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61`](https://basescan.org/address/0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61)
 
 ### Canonical API Endpoints
 
@@ -434,7 +434,7 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_FAILOVER_MODELS=gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-2.0-flash
 
 # x402 Micropayment Protocol
-PAY_TO_ADDRESS=0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63
+PAY_TO_ADDRESS=0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61
 X402_ENABLED=true
 X402_NETWORK=eip155:8453
 X402_PRICE_EVALUATE=0.015

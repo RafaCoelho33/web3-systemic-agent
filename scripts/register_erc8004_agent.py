@@ -17,7 +17,7 @@ Usage Examples:
     # 2. Custom public URL and payout wallet saved to JSON file:
     python scripts/register_erc8004_agent.py \\
         --public-url https://web3-systemic-agent.onrender.com \\
-        --pay-to 0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63 \\
+        --pay-to 0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61 \\
         --output erc8004-registration.json
 """
 
@@ -44,7 +44,7 @@ if "pytest" not in sys.modules:
         pass
 
 DEFAULT_PUBLIC_URL = "https://web3-systemic-agent.onrender.com"
-DEFAULT_PAY_TO_ADDRESS = "0x2b7F1fd931f7f28f89e0f688Dd5Bb7a620c24b63"
+DEFAULT_PAY_TO_ADDRESS = "0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61"
 ERC8004_TYPE_URI = "https://eips.ethereum.org/EIPS/eip-8004#registration-v1"
 REGISTER_SELECTOR = "0xf2c298be"  # keccak256("register(string)")[:4]
 
