@@ -1,89 +1,16 @@
-"""
-Modular x402 Payments Package.
+"""Backwards-compatibility alias for web3_systemic_agent.payments."""
+import os
+import sys
 
-Provides configuration, CDP authentication, Bazaar discovery schemas,
-EIP-3009 header handling, facilitator adapters, and payment gate orchestration.
-"""
+_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
-from src.payments._sdk import HAS_X402_BAZAAR, HAS_X402_SDK
-from src.payments.bazaar import (
-    QuickAuditRequest,
-    TokenCheckRequest,
-    build_bazaar_discovery_extension,
-)
-from src.payments.cdp_auth import CDPFacilitatorAuthProvider
-from src.payments.config import (
-    ARBITRUM_ONE_USDC,
-    BASE_MAINNET_USDC,
-    BASE_SEPOLIA_USDC,
-    CDP_MAINNET_FACILITATOR_URL,
-    DEFAULT_FACILITATOR_URL,
-    DEFAULT_PAY_TO_ADDRESS,
-    DEFAULT_X402_NETWORK,
-    DEFAULT_X402_PRICE_DEEP_AUDIT_USDC,
-    DEFAULT_X402_PRICE_PREFLIGHT_USDC,
-    DEFAULT_X402_PRICE_TOKEN_CHECK_USDC,
-    DEFAULT_X402_PRICE_USDC,
-    NETWORK_PROFILES,
-    USDC_DECIMALS,
-    X402Config,
-    atomic_to_usdc,
-    get_network_profile,
-    usdc_to_atomic,
-)
-from src.payments.eip3009 import (
-    build_402_response,
-    create_eip3009_payment_header,
-    parse_x402_header,
-)
-from src.payments.facilitator import (
-    HTTPX402Facilitator,
-    MockX402Facilitator,
-    SettlementResult,
-    VerificationResult,
-    get_x402_facilitator,
-)
-from src.payments.gate import (
-    PaymentGate,
-    PaymentGateResult,
-    apply_receipt_headers,
-    execute_paid_request,
-)
+import web3_systemic_agent.payments as _impl  # noqa: E402
 
-__all__ = [
-    "ARBITRUM_ONE_USDC",
-    "BASE_MAINNET_USDC",
-    "BASE_SEPOLIA_USDC",
-    "CDPFacilitatorAuthProvider",
-    "CDP_MAINNET_FACILITATOR_URL",
-    "DEFAULT_FACILITATOR_URL",
-    "DEFAULT_PAY_TO_ADDRESS",
-    "DEFAULT_X402_NETWORK",
-    "DEFAULT_X402_PRICE_DEEP_AUDIT_USDC",
-    "DEFAULT_X402_PRICE_PREFLIGHT_USDC",
-    "DEFAULT_X402_PRICE_TOKEN_CHECK_USDC",
-    "DEFAULT_X402_PRICE_USDC",
-    "HAS_X402_BAZAAR",
-    "HAS_X402_SDK",
-    "HTTPX402Facilitator",
-    "MockX402Facilitator",
-    "NETWORK_PROFILES",
-    "PaymentGate",
-    "PaymentGateResult",
-    "QuickAuditRequest",
-    "SettlementResult",
-    "TokenCheckRequest",
-    "USDC_DECIMALS",
-    "VerificationResult",
-    "X402Config",
-    "apply_receipt_headers",
-    "atomic_to_usdc",
-    "build_402_response",
-    "build_bazaar_discovery_extension",
-    "create_eip3009_payment_header",
-    "execute_paid_request",
-    "get_network_profile",
-    "get_x402_facilitator",
-    "parse_x402_header",
-    "usdc_to_atomic",
-]
+_prefix = "web3_systemic_agent.payments."
+for _name, _mod in list(sys.modules.items()):
+    if _name.startswith(_prefix):
+        sys.modules[f"{__name__}.{_name[len(_prefix):]}"] = _mod
+
+sys.modules[__name__] = _impl
