@@ -448,9 +448,17 @@ class TestMCPRemoteProxyAndProtocolNegotiation:
         mock_http_client.get = AsyncMock(return_value=mock_get_resp)
         mock_http_client.post = AsyncMock(return_value=mock_post_resp)
 
+        from src.x402_payment import X402Config
+
         server = Web3SystemicMCPServer(
             agent_url="https://agent.example.com",
             buyer_private_key=buyer_acc.key.hex(),
+            x402_config=X402Config(
+                enabled=True,
+                pay_to_address=pay_to,
+                network="eip155:8453",
+                price_per_eval_usdc=0.015,
+            ),
             remote_mode=True,
             http_client=mock_http_client,
         )

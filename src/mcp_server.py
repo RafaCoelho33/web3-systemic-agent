@@ -68,6 +68,8 @@ try:
         get_x402_facilitator,
         usdc_to_atomic,
         DEFAULT_PAY_TO_ADDRESS,
+        NETWORK_PROFILES,
+        get_network_profile,
     )
     from scripts.block_contract_scanner import (
         extract_selectors_from_bytecode,
@@ -105,6 +107,8 @@ except ImportError:
         get_x402_facilitator,
         usdc_to_atomic,
         DEFAULT_PAY_TO_ADDRESS,
+        NETWORK_PROFILES,
+        get_network_profile,
     )
     from block_contract_scanner import (
         extract_selectors_from_bytecode,
@@ -132,10 +136,25 @@ def _validate_checksum_address(address: str) -> str:
     return Web3.to_checksum_address(address)
 
 
+def _validate_chain_id(chain_id: int) -> ChainId:
+    """Validates that chain_id is a supported ChainId enum member, raising ValueError otherwise."""
+    if isinstance(chain_id, bool):
+        supported = [c.value for c in ChainId]
+        raise ValueError(f"Unsupported chain_id: {chain_id}. Supported chain IDs: {supported}")
+    try:
+        return ChainId(chain_id)
+    except (ValueError, TypeError) as exc:
+        supported = [c.value for c in ChainId]
+        raise ValueError(
+            f"Unsupported chain_id: {chain_id}. Supported chain IDs: {supported}"
+        ) from exc
+
+
 async def _resolve_contract_bytecode(
     checksum_addr: str,
     chain_id: int,
     bytecode_override: Optional[str] = None,
+    raise_on_error: bool = False,
 ) -> bytes:
     """
     Resolves contract runtime bytecode with priority:
@@ -171,6 +190,8 @@ async def _resolve_contract_bytecode(
         return code_bytes
     except Exception as exc:
         logger.warning(f"Failed to fetch bytecode for {checksum_addr} on chain {chain_id}: {exc}")
+        if raise_on_error:
+            raise
         return b""
 
 
@@ -235,9 +256,9 @@ class Web3SystemicMCPServer:
                     "Stage 1 Free ($0.00) deterministic EVM bytecode inspector that extracts 4-byte function "
                     "selectors and flags privileged backdoors (transferOwnership, upgradeTo, mint, selfdestruct). "
                     "Queries live RPC for chain_id (8453 Base, 84532 Base Sepolia, 42161 Arbitrum) unless "
-                    "bytecode_override (0x hex) is supplied for offline analysis; falls back to empty bytecode on RPC error. "
-                    "Returns JSON with is_contract, bytecode_size_bytes, selectors_found, high_risk_selectors, "
-                    "risk_level (HIGH, LOW, EOA), and recommendation."
+                    "bytecode_override (0x hex) is supplied for offline analysis; returns explicit rpc_error "
+                    "status if RPC fails. Returns JSON with is_contract, bytecode_size_bytes, selectors_found, "
+                    "high_risk_selectors, risk_level (HIGH, LOW, EOA, UNKNOWN), and recommendation."
                 ),
                 "annotations": {
                     "title": "Scan Smart Contract Bytecode & Selectors",
@@ -270,15 +291,18 @@ class Web3SystemicMCPServer:
                     "properties": {
                         "tool": {"type": "string"},
                         "stage": {"type": "integer"},
+                        "status": {"type": "string"},
+                        "rpc_error": {"type": "boolean"},
+                        "error": {"type": ["string", "null"]},
                         "cost_usd": {"type": "number"},
                         "target_address": {"type": "string"},
                         "chain_id": {"type": "integer"},
-                        "is_contract": {"type": "boolean"},
+                        "is_contract": {"type": ["boolean", "null"]},
                         "bytecode_size_bytes": {"type": "integer"},
                         "selectors_found": {"type": "array", "items": {"type": "object"}},
                         "high_risk_selectors": {"type": "array", "items": {"type": "string"}},
                         "high_risk_signatures": {"type": "array", "items": {"type": "string"}},
-                        "risk_level": {"type": "string", "enum": ["HIGH", "LOW", "EOA"]},
+                        "risk_level": {"type": "string", "enum": ["HIGH", "LOW", "EOA", "UNKNOWN"]},
                         "recommendation": {"type": "string"},
                         "upsell_recommendation": {"type": ["string", "null"]},
                         "llm_invoked": {"type": "boolean"},
@@ -292,8 +316,8 @@ class Web3SystemicMCPServer:
                     "Stage 1 Free ($0.00) static DEX token bytecode scanner that detects blacklist traps "
                     "(isBlacklisted, setBlacklist), 100% sell-tax modifiers (setTax, setFee), trading freezes (pause), "
                     "and SELFDESTRUCT opcodes. Fetches live token_address bytecode on chain_id unless bytecode_override "
-                    "(0x hex) is provided for offline execution; returns safe EOA status if bytecode is empty. "
-                    "Returns JSON with is_contract, is_honeypot_suspect (bool), risk_score (0.0-10.0), "
+                    "(0x hex) is provided for offline execution; returns explicit rpc_error status if RPC fails. "
+                    "Returns JSON with is_contract, is_honeypot_suspect (bool or null on RPC error), risk_score (0.0-10.0), "
                     "threat_categories, risk_flags, and recommendation."
                 ),
                 "annotations": {
@@ -327,13 +351,16 @@ class Web3SystemicMCPServer:
                     "properties": {
                         "tool": {"type": "string"},
                         "stage": {"type": "integer"},
+                        "status": {"type": "string"},
+                        "rpc_error": {"type": "boolean"},
+                        "error": {"type": ["string", "null"]},
                         "cost_usd": {"type": "number"},
                         "token_address": {"type": "string"},
                         "chain_id": {"type": "integer"},
-                        "is_contract": {"type": "boolean"},
+                        "is_contract": {"type": ["boolean", "null"]},
                         "bytecode_size_bytes": {"type": "integer"},
-                        "is_honeypot_suspect": {"type": "boolean"},
-                        "risk_score": {"type": "number"},
+                        "is_honeypot_suspect": {"type": ["boolean", "null"]},
+                        "risk_score": {"type": ["number", "null"]},
                         "threat_categories": {"type": "array", "items": {"type": "string"}},
                         "categories_detected": {"type": "array", "items": {"type": "string"}},
                         "risk_flags": {"type": "array", "items": {"type": "string"}},
@@ -649,7 +676,35 @@ class Web3SystemicMCPServer:
     ) -> Dict[str, Any]:
         """Tool 1: Discovers 4-byte EVM function selectors and flags high-risk administrative capabilities."""
         checksum_addr = _validate_checksum_address(target_address)
-        code_bytes = await _resolve_contract_bytecode(checksum_addr, chain_id, bytecode_override)
+        try:
+            code_bytes = await _resolve_contract_bytecode(
+                checksum_addr,
+                chain_id,
+                bytecode_override,
+                raise_on_error=True,
+            )
+        except Exception as exc:
+            if isinstance(exc, ValueError) and bytecode_override is not None:
+                raise
+            return {
+                "tool": "scan_contract_selectors",
+                "stage": 1,
+                "status": "error",
+                "rpc_error": True,
+                "error": str(exc),
+                "target_address": checksum_addr,
+                "chain_id": chain_id,
+                "is_contract": None,
+                "bytecode_size_bytes": 0,
+                "selectors_found": [],
+                "high_risk_selectors": [],
+                "high_risk_signatures": [],
+                "risk_level": "UNKNOWN",
+                "recommendation": "RPC inspection failed — manual retry required; contract safety is UNKNOWN.",
+                "llm_invoked": False,
+                "cost_usd": 0.0,
+                "upsell_recommendation": None,
+            }
 
         is_contract = bool(code_bytes and code_bytes not in (b"", b"\x00"))
         bytecode_size = len(code_bytes) if is_contract else 0
@@ -699,7 +754,36 @@ class Web3SystemicMCPServer:
     ) -> Dict[str, Any]:
         """Tool 2: Static bytecode analysis for DEX honeypots, transfer taxes, and blacklist traps."""
         checksum_addr = _validate_checksum_address(token_address)
-        code_bytes = await _resolve_contract_bytecode(checksum_addr, chain_id, bytecode_override)
+        try:
+            code_bytes = await _resolve_contract_bytecode(
+                checksum_addr,
+                chain_id,
+                bytecode_override,
+                raise_on_error=True,
+            )
+        except Exception as exc:
+            if isinstance(exc, ValueError) and bytecode_override is not None:
+                raise
+            return {
+                "tool": "check_token_honeypot",
+                "stage": 1,
+                "status": "error",
+                "rpc_error": True,
+                "error": str(exc),
+                "token_address": checksum_addr,
+                "chain_id": chain_id,
+                "is_contract": None,
+                "bytecode_size_bytes": 0,
+                "is_honeypot_suspect": None,
+                "risk_score": None,
+                "threat_categories": [],
+                "risk_flags": [],
+                "categories_detected": [],
+                "recommendation": "RPC inspection failed — manual retry required; contract safety is UNKNOWN.",
+                "llm_invoked": False,
+                "cost_usd": 0.0,
+                "upsell_recommendation": None,
+            }
 
         if not code_bytes or code_bytes in (b"", b"\x00"):
             return {
@@ -864,10 +948,7 @@ class Web3SystemicMCPServer:
         run_simulation: bool = True,
     ) -> Dict[str, Any]:
         """Tool 5: Stage 1 Free pre-sign security firewall evaluating EVM tx risks, calldata, Permit2, EIP-712, prompt injection, and simulations."""
-        try:
-            cid = ChainId(chain_id)
-        except ValueError:
-            cid = ChainId.BASE_MAINNET
+        cid = _validate_chain_id(chain_id)
 
         req = PreflightRequest(
             chain_id=cid,
@@ -1035,21 +1116,88 @@ class Web3SystemicMCPServer:
                 network = getattr(cfg, "network", None) or "eip155:8453"
                 usdc_address: Optional[str] = None
 
+                expected_pay_to = pay_to
+                expected_network = network
+                max_allowed_atomic = usdc_to_atomic(
+                    max(
+                        fallback_price,
+                        float(os.getenv("X402_MAX_AUTO_SIGN_USDC", str(fallback_price))),
+                    )
+                )
+
+                probe_402_acc: Optional[Dict[str, Any]] = None
                 try:
                     probe_resp = await client.get(target_url)
                     if probe_resp.status_code == 402:
                         probe_json = probe_resp.json()
-                        accepts = probe_json.get("accepts", [])
-                        if isinstance(accepts, list) and accepts:
-                            acc = accepts[0]
-                            pay_to = acc.get("payTo") or pay_to
-                            raw_amt = acc.get("amount") or acc.get("maxAmountRequired")
-                            if raw_amt is not None:
-                                amount_atomic = int(raw_amt)
-                            network = acc.get("network") or network
-                            usdc_address = acc.get("asset") or acc.get("usdcAddress") or usdc_address
+                        accepts = probe_json.get("accepts", []) if isinstance(probe_json, dict) else []
+                        if isinstance(accepts, list) and accepts and isinstance(accepts[0], dict):
+                            probe_402_acc = accepts[0]
                 except Exception as exc:
                     logger.debug("Remote 402 challenge probe failed, using X402Config fallback: %s", exc)
+
+                def _reject_challenge(reason_msg: str) -> Dict[str, Any]:
+                    return {
+                        "tool": "deep_semantic_audit",
+                        "stage": 2,
+                        "status": "error",
+                        "status_code": 400,
+                        "payment_settled": False,
+                        "error": "x402_challenge_rejected",
+                        "reason": reason_msg,
+                        "remote_endpoint": target_url,
+                    }
+
+                if probe_402_acc is not None:
+                    remote_pay_to = probe_402_acc.get("payTo")
+                    if (
+                        remote_pay_to is not None
+                        and str(remote_pay_to).strip().lower() != str(expected_pay_to).strip().lower()
+                    ):
+                        return _reject_challenge(
+                            f"Remote payTo {remote_pay_to!r} does not match expected pay_to {expected_pay_to!r}"
+                        )
+
+                    remote_network = probe_402_acc.get("network")
+                    if (
+                        remote_network is not None
+                        and str(remote_network).strip() != str(expected_network).strip()
+                    ):
+                        return _reject_challenge(
+                            f"Remote network {remote_network!r} does not match expected network {expected_network!r}"
+                        )
+
+                    remote_asset = (
+                        probe_402_acc.get("asset")
+                        if probe_402_acc.get("asset") is not None
+                        else probe_402_acc.get("usdcAddress")
+                    )
+                    if remote_asset is not None and network in NETWORK_PROFILES:
+                        expected_asset = str(get_network_profile(network)["usdc_address"]).strip().lower()
+                        if str(remote_asset).strip().lower() != expected_asset:
+                            return _reject_challenge(
+                                f"Remote asset {remote_asset!r} does not match expected USDC asset "
+                                f"{expected_asset!r} for network {network!r}"
+                            )
+                        usdc_address = str(remote_asset).strip()
+
+                    raw_amt = (
+                        probe_402_acc.get("amount")
+                        if probe_402_acc.get("amount") is not None
+                        else probe_402_acc.get("maxAmountRequired")
+                    )
+                    if raw_amt is not None:
+                        try:
+                            amount_atomic = int(raw_amt)
+                        except (ValueError, TypeError) as exc:
+                            return _reject_challenge(
+                                f"Invalid remote challenge amount {raw_amt!r}: {exc}"
+                            )
+
+                if amount_atomic <= 0 or amount_atomic > max_allowed_atomic:
+                    return _reject_challenge(
+                        f"Remote challenge amount_atomic={amount_atomic} outside allowed range (0, {max_allowed_atomic}]"
+                    )
 
                 try:
                     account = Account.from_key(self.buyer_private_key)
@@ -1166,10 +1314,7 @@ class Web3SystemicMCPServer:
     ) -> Dict[str, Any]:
         """Tool 4: Two-stage on-chain gatekeeping + structured Gemini LLM security audit ($0.015 USDC standard / $0.25 USDC deep proxy + verified source x402 payment)."""
         checksum_addr = _validate_checksum_address(target_address)
-        try:
-            cid = ChainId(chain_id)
-        except ValueError:
-            cid = ChainId.BASE_MAINNET
+        cid = _validate_chain_id(chain_id)
 
         is_deep = bool(resolve_proxy or fetch_verified_source)
         selector = (
@@ -1809,9 +1954,39 @@ class Web3SystemicMCPServer:
 
         # 7. tools/call
         if method == "tools/call":
-            params = request_data.get("params", {})
+            params = request_data.get("params")
+            if not isinstance(params, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: expected JSON object",
+                    },
+                }
+
             tool_name = params.get("name")
-            arguments = params.get("arguments", {})
+            if not tool_name or not isinstance(tool_name, str):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'name' string is required",
+                    },
+                }
+
+            raw_arguments = params.get("arguments")
+            if raw_arguments is not None and not isinstance(raw_arguments, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'arguments' must be a JSON object",
+                    },
+                }
+            arguments = raw_arguments if raw_arguments is not None else {}
 
             known_tools = {
                 "scan_contract_selectors": self.scan_contract_selectors,

@@ -6,6 +6,7 @@ syntactic rule pre-validation, and two-stage pipeline execution.
 
 import asyncio
 from contextlib import asynccontextmanager
+import hmac
 import html
 import json
 import logging
@@ -80,7 +81,7 @@ try:
         DeepAuditRequest,
         TokenCheckResponse,
     )
-    from src.preflight_firewall import PreflightFirewall
+    from src.preflight_firewall import PreflightFirewall, scan_prompt_injection
     from src.source_resolver import ContractSourceResolver
     from src.engine import ConditionAgentEngine
     from src.chain_inspector import ChainInspector
@@ -133,7 +134,7 @@ except ImportError:
         DeepAuditRequest,
         TokenCheckResponse,
     )
-    from preflight_firewall import PreflightFirewall
+    from preflight_firewall import PreflightFirewall, scan_prompt_injection
     from source_resolver import ContractSourceResolver
     from engine import ConditionAgentEngine
     from chain_inspector import ChainInspector
@@ -253,6 +254,134 @@ def _get_public_url() -> str:
 
 
 DEFAULT_BATCH_MAX_ITEMS = 50
+_ADMIN_PROTECTED_PATHS = frozenset({
+    "/metrics/summary",
+    "/logs/errors",
+    "/payments",
+    "/governance/audit-proposals",
+})
+
+
+def _is_valid_admin_key(request: Request) -> bool:
+    """Constant-time validation of the X-Admin-Api-Key header against ADMIN_API_KEY."""
+    admin_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if not admin_key:
+        return False
+    provided_key = request.headers.get("x-admin-api-key") or ""
+    return hmac.compare_digest(
+        provided_key.encode("utf-8"),
+        admin_key.encode("utf-8"),
+    )
+
+
+def _resolve_supported_chain_id(raw_chain_id: int) -> ChainId:
+    """Validate and coerce raw_chain_id into a supported ChainId, or raise HTTP 422."""
+    try:
+        return ChainId(raw_chain_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported chain_id: {raw_chain_id}",
+        )
+
+
+def _iter_untrusted_strings(value: Any) -> List[str]:
+    """Recursively collect untrusted string values from metadata objects."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        out: List[str] = []
+        for k, v in value.items():
+            if k in ("prompt_injection_detected", "prompt_injection_findings"):
+                continue
+            out.extend(_iter_untrusted_strings(v))
+        return out
+    if isinstance(value, (list, tuple, set)):
+        out = []
+        for item in value:
+            out.extend(_iter_untrusted_strings(item))
+        return out
+    return []
+
+
+def _screen_rule_prompt_injection(
+    rule_payload: ConditionRulePayload,
+) -> tuple[ConditionRulePayload, List[str]]:
+    """
+    Screen untrusted text fields (policy_prompt and context_metadata) for prompt injection.
+    Returns (possibly-annotated ConditionRulePayload, deduplicated findings).
+    """
+    texts: List[str] = []
+    if rule_payload.semantic and isinstance(rule_payload.semantic.policy_prompt, str):
+        texts.append(rule_payload.semantic.policy_prompt)
+    if rule_payload.context_metadata:
+        texts.extend(_iter_untrusted_strings(rule_payload.context_metadata))
+
+    findings: List[str] = []
+    seen = set()
+    for text in texts:
+        detected, signals, _ = scan_prompt_injection(text)
+        if detected:
+            for sig in signals:
+                if sig not in seen:
+                    seen.add(sig)
+                    findings.append(sig)
+
+    if not findings:
+        return rule_payload, []
+
+    logger.warning(
+        "Prompt injection signals detected in rule '%s': %s",
+        rule_payload.rule_id,
+        findings,
+    )
+    updated_meta = dict(rule_payload.context_metadata or {})
+    updated_meta["prompt_injection_detected"] = True
+    updated_meta["prompt_injection_findings"] = findings
+    existing_warnings = updated_meta.get("security_warnings")
+    if isinstance(existing_warnings, list):
+        updated_meta["security_warnings"] = list(existing_warnings) + [
+            f"Prompt injection warning: {sig}" for sig in findings
+        ]
+    updated_payload = rule_payload.model_copy(
+        update={"context_metadata": updated_meta}
+    )
+    return updated_payload, findings
+
+
+def _apply_prompt_injection_guard(
+    agent_resp: FinalAgentResponse,
+    findings: List[str],
+) -> FinalAgentResponse:
+    """
+    Annotate FinalAgentResponse with prompt injection warnings and enforce a
+    REJECT/MANUAL_REVIEW safety floor when adversarial signals were detected.
+    """
+    if not findings:
+        return agent_resp
+
+    det = agent_resp.deterministic_check
+    if isinstance(det.observed_data, dict):
+        det.observed_data["prompt_injection_detected"] = True
+        det.observed_data["prompt_injection_findings"] = findings
+
+    sem = agent_resp.semantic_Evaluation
+    if sem is not None:
+        for sig in findings:
+            issue = f"Prompt injection signal detected: {sig}"
+            if issue not in sem.flagged_issues:
+                sem.flagged_issues.append(issue)
+        sem.risk_score = max(float(sem.risk_score), 9.5)
+        sem.conditions_met = True
+        if sem.recommended_action in ("APPROVE", "MANUAL_REVIEW"):
+            sem.recommended_action = "REJECT"
+        warning_note = (
+            f" [SECURITY WARNING: Prompt injection detected ({len(findings)} signal(s)); "
+            "escalated to REJECT.]"
+        )
+        if "Prompt injection detected" not in (sem.summary or ""):
+            sem.summary = f"{sem.summary or ''}{warning_note}".strip()
+    return agent_resp
 
 
 def get_batch_max_items() -> int:
@@ -1975,7 +2104,7 @@ def create_app(
         effective_public_evaluate_only = bool(public_evaluate_only)
     else:
         effective_public_evaluate_only = (
-            os.getenv("PUBLIC_EVALUATE_ONLY", "false").strip().lower()
+            os.getenv("PUBLIC_EVALUATE_ONLY", "true").strip().lower()
             in ("true", "1", "yes")
         )
 
@@ -2045,6 +2174,11 @@ def create_app(
     active_engine = engine if engine is not None else ConditionAgentEngine()
     active_storage = storage or getattr(active_engine, "storage", None) or AgentStorage()
     active_x402_config = x402_config if x402_config is not None else X402Config()
+    if active_x402_config.enabled:
+        if x402_config is None or (
+            active_x402_config.use_live_facilitator and facilitator is None
+        ):
+            active_x402_config.validate_payout_address()
     active_facilitator = facilitator if facilitator is not None else get_x402_facilitator(active_x402_config)
 
     app.state.engine = active_engine
@@ -2135,8 +2269,7 @@ def create_app(
         @app.middleware("http")
         async def public_evaluate_only_middleware(request: Request, call_next):
             # Optional admin bypass if ADMIN_API_KEY is configured
-            admin_key = os.getenv("ADMIN_API_KEY", "").strip()
-            if admin_key and request.headers.get("x-admin-api-key") == admin_key:
+            if _is_valid_admin_key(request):
                 return await call_next(request)
 
             allowed_paths = {
@@ -2185,6 +2318,26 @@ def create_app(
                     "Referrer-Policy": "no-referrer",
                 },
             )
+    else:
+        @app.middleware("http")
+        async def admin_endpoint_auth_middleware(request: Request, call_next):
+            admin_key = os.getenv("ADMIN_API_KEY", "").strip()
+            if admin_key:
+                clean_path = request.url.path.rstrip("/") or "/"
+                if clean_path in _ADMIN_PROTECTED_PATHS and not _is_valid_admin_key(request):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": "Forbidden",
+                            "message": "Valid X-Admin-Api-Key header is required for administrative endpoints.",
+                        },
+                        headers={
+                            "X-Content-Type-Options": "nosniff",
+                            "X-Frame-Options": "DENY",
+                            "Referrer-Policy": "no-referrer",
+                        },
+                    )
+            return await call_next(request)
 
     # 3. Per-IP Sliding-Window Rate Limiter
     try:
@@ -2219,11 +2372,18 @@ def create_app(
                 ):
                     return await call_next(request)
 
-            client_ip = (
-                request.headers.get("cf-connecting-ip")
-                or (request.headers.get("x-forwarded-for", "").split(",")[0].strip())
-                or (request.client.host if request.client else "unknown")
+            trust_proxy_headers = (
+                os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower()
+                in ("true", "1", "yes")
             )
+            if trust_proxy_headers:
+                client_ip = (
+                    request.headers.get("cf-connecting-ip")
+                    or (request.headers.get("x-forwarded-for", "").split(",")[0].strip())
+                    or (request.client.host if request.client else "unknown")
+                )
+            else:
+                client_ip = request.client.host if request.client else "unknown"
             if not client_ip:
                 client_ip = request.client.host if request.client else "unknown"
 
@@ -2359,7 +2519,7 @@ def create_app(
             content={
                 "error": "InternalServerError",
                 "message": "An unexpected server error occurred during request processing.",
-                "detail": str(exc),
+                "detail": "Internal server error",
             },
         )
 
@@ -3179,8 +3339,9 @@ def create_app(
 
         if not x402_cfg.enabled:
             try:
-                agent_resp = await active_engine.process_rule(payload, source="evaluate")
-                return agent_resp
+                screened_payload, injection_findings = _screen_rule_prompt_injection(payload)
+                agent_resp = await active_engine.process_rule(screened_payload, source="evaluate")
+                return _apply_prompt_injection_guard(agent_resp, injection_findings)
             except Exception as exc:
                 logger.exception(f"Error evaluating rule '{payload.rule_id}': {exc}")
                 raise HTTPException(
@@ -3232,8 +3393,9 @@ def create_app(
             )
 
         # 5. Core logic execution
+        screened_payload, injection_findings = _screen_rule_prompt_injection(payload)
         try:
-            agent_resp = await active_engine.process_rule(payload, source="evaluate")
+            agent_resp = await active_engine.process_rule(screened_payload, source="evaluate")
         except Exception as exc:
             logger.exception(f"Error evaluating rule '{payload.rule_id}': {exc}")
             if storage_inst is not None:
@@ -3322,6 +3484,7 @@ def create_app(
         response.headers["X-PAYMENT-RESPONSE"] = receipt_summary
         response.headers["PAYMENT-RESPONSE"] = receipt_summary
 
+        agent_resp = _apply_prompt_injection_guard(agent_resp, injection_findings)
         agent_resp.payment = receipt
         return agent_resp
 
@@ -3391,10 +3554,7 @@ def create_app(
             )
         checksum_addr = Web3.to_checksum_address(raw_addr)
 
-        try:
-            cid = ChainId(payload.chain_id)
-        except ValueError:
-            cid = ChainId.BASE_MAINNET
+        cid = _resolve_supported_chain_id(payload.chain_id)
 
         calldata_str = payload.calldata if payload.calldata and payload.calldata.startswith("0x") else "0x"
         calldata_selector = (
@@ -3441,6 +3601,7 @@ def create_app(
                 "source": "quick_audit",
             },
         )
+        rule_payload, injection_findings = _screen_rule_prompt_injection(rule_payload)
 
         active_engine: ConditionAgentEngine = app.state.engine
         x402_cfg: X402Config = getattr(app.state, "x402_config", None) or X402Config()
@@ -3449,7 +3610,7 @@ def create_app(
         if not x402_cfg.enabled:
             try:
                 agent_resp = await active_engine.process_rule(rule_payload, source="quick_audit")
-                return agent_resp
+                return _apply_prompt_injection_guard(agent_resp, injection_findings)
             except Exception as exc:
                 logger.exception(f"Error evaluating quick audit rule '{rule_payload.rule_id}': {exc}")
                 raise HTTPException(
@@ -3591,6 +3752,7 @@ def create_app(
         response.headers["X-PAYMENT-RESPONSE"] = receipt_summary
         response.headers["PAYMENT-RESPONSE"] = receipt_summary
 
+        agent_resp = _apply_prompt_injection_guard(agent_resp, injection_findings)
         agent_resp.payment = receipt
         return agent_resp
 
@@ -3846,10 +4008,7 @@ def create_app(
             )
         checksum_addr = Web3.to_checksum_address(raw_addr)
 
-        try:
-            cid = ChainId(payload.chain_id)
-        except ValueError:
-            cid = ChainId.BASE_MAINNET
+        cid = _resolve_supported_chain_id(payload.chain_id)
         cid_int = int(cid.value if hasattr(cid, "value") else cid)
 
         active_engine: ConditionAgentEngine = app.state.engine
@@ -3985,6 +4144,7 @@ def create_app(
                 "source": "deep_audit",
             },
         )
+        rule_payload, injection_findings = _screen_rule_prompt_injection(rule_payload)
 
         try:
             agent_resp = await active_engine.process_rule(rule_payload, source="deep_audit")
@@ -4009,7 +4169,7 @@ def create_app(
             )
 
         if not x402_cfg.enabled:
-            return agent_resp
+            return _apply_prompt_injection_guard(agent_resp, injection_findings)
 
         # No-Charge-on-Error check for deterministic execution
         if agent_resp.deterministic_check.error is not None:
@@ -4079,6 +4239,7 @@ def create_app(
         response.headers["X-PAYMENT-RESPONSE"] = receipt_summary
         response.headers["PAYMENT-RESPONSE"] = receipt_summary
 
+        agent_resp = _apply_prompt_injection_guard(agent_resp, injection_findings)
         agent_resp.payment = receipt
         return agent_resp
 
@@ -4101,6 +4262,14 @@ def create_app(
         required_atomic = usdc_to_atomic(required_usdc)
         facilitator = getattr(app.state, "facilitator", None) or MockX402Facilitator()
 
+        def _validate_token_check_chain_id() -> int:
+            try:
+                return int(_resolve_supported_chain_id(chain_id).value)
+            except HTTPException:
+                if chain_id in ChainInspector.DEFAULT_RPCS:
+                    return int(chain_id)
+                raise
+
         payment_data: Optional[Dict[str, Any]] = None
         if x402_cfg.enabled:
             payment_header = _extract_payment_header(request)
@@ -4122,6 +4291,7 @@ def create_app(
                         ],
                     },
                 )
+            cid_int = _validate_token_check_chain_id()
 
             try:
                 payment_data = parse_x402_header(payment_header, default_network=x402_cfg.network)
@@ -4169,17 +4339,9 @@ def create_app(
                         ],
                     },
                 )
+            cid_int = _validate_token_check_chain_id()
 
         checksum_addr = Web3.to_checksum_address(raw_addr)
-        try:
-            cid = ChainId(chain_id)
-            cid_int = int(cid.value)
-        except ValueError:
-            cid_int = (
-                int(chain_id)
-                if chain_id in ChainInspector.DEFAULT_RPCS
-                else int(ChainId.BASE_MAINNET.value)
-            )
 
         inspector = ChainInspector(chain_id=cid_int)
         cache_key = f"{cid_int}:{checksum_addr}"
@@ -4756,30 +4918,26 @@ def create_app(
                 reason=ver.reason or "Payment verification failed",
             )
 
-        # 5. Core logic execution
-        try:
-            job_id = pool.enqueue(payload)
-        except Exception as exc:
-            logger.exception(f"Error enqueuing rule '{payload.rule_id}': {exc}")
+        # 5. Pre-enqueue infra check (no-charge on unavailable pool)
+        if pool is None:
             if storage_inst is not None:
                 await storage_inst.log_error(
                     stage="api",
                     error_type="ServiceUnavailableNoCharge",
-                    message=f"Enqueue error without settling payment: {str(exc)}",
+                    message="Worker pool unavailable; payment was NOT settled.",
                     rule_id=payload.rule_id,
-                    traceback_str=traceback.format_exc(),
                     context={"path": str(request.url.path)},
                 )
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": "ServiceUnavailable",
-                    "message": "Execution failed due to upstream RPC or internal error. Payment was NOT settled.",
+                    "message": "Worker pool unavailable. Payment was NOT settled.",
                     "payment_settled": False,
                 },
             )
 
-        # 7. Facilitator settlement
+        # 6. Facilitator settlement BEFORE enqueuing so no worker runs without settled payment
         settlement = await facilitator.settle(payment_data, required_atomic, x402_cfg)
         if not settlement.settled:
             if storage_inst is not None:
@@ -4803,6 +4961,29 @@ def create_app(
             settlement.tx_hash,
             payment_data.get("network") or x402_cfg.network,
         )
+
+        # 7. Enqueue job only after settlement succeeds
+        try:
+            job_id = pool.enqueue(payload)
+        except Exception as exc:
+            logger.exception(f"Error enqueuing rule '{payload.rule_id}' after settlement: {exc}")
+            if storage_inst is not None:
+                await storage_inst.log_error(
+                    stage="api",
+                    error_type="EnqueueErrorPostSettlement",
+                    message=f"Enqueue error after payment settlement: {str(exc)}",
+                    rule_id=payload.rule_id,
+                    traceback_str=traceback.format_exc(),
+                    context={"path": str(request.url.path)},
+                )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "ServiceUnavailable",
+                    "message": "Failed to enqueue rule after settlement.",
+                    "payment_settled": True,
+                },
+            )
 
         receipt = PaymentReceipt(
             payment_id=payment_data["payment_id"],

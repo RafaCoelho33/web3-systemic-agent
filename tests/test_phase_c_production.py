@@ -447,8 +447,9 @@ class TestPhaseCSecurityHardening:
         data = resp4.json()
         assert data.get("error") == "TooManyRequests"
 
-    def test_rate_limiter_isolates_ips_via_cloudflare_header(self, temp_storage):
+    def test_rate_limiter_isolates_ips_via_cloudflare_header(self, temp_storage, monkeypatch):
         """Rate limiter identifies clients using CF-Connecting-IP so an attacking IP does not block legitimate IPs."""
+        monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
         app = create_app(storage=temp_storage, rate_limit_per_minute=2)
         client = TestClient(app)
 
@@ -797,7 +798,11 @@ class TestPhaseCBazaarAndCDPMainnet:
         assert resp.status_code == 422
 
     def test_cdp_api_key_config_and_auth_provider(self, monkeypatch):
-        """X402Config recognizes CDP API keys and CDPFacilitatorAuthProvider provides auth headers."""
+        """X402Config recognizes CDP API keys and CDPFacilitatorAuthProvider fails closed on invalid key and signs valid Ed25519 JWTs."""
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
         monkeypatch.setenv("CDP_API_KEY_ID", "cdp-key-id-123")
         monkeypatch.setenv("CDP_API_KEY_SECRET", "cdp-secret-xyz")
         monkeypatch.delenv("FACILITATOR_URL", raising=False)
@@ -808,10 +813,31 @@ class TestPhaseCBazaarAndCDPMainnet:
         assert cfg.has_cdp_credentials() is True
         assert cfg.facilitator_url == "https://api.cdp.coinbase.com/platform/v2/x402"
 
-        provider = CDPFacilitatorAuthProvider(cfg.cdp_api_key_id, cfg.cdp_api_key_secret)
-        headers = provider.get_auth_headers()
-        assert headers.verify["X-CDP-API-KEY-ID"] == "cdp-key-id-123"
-        assert "Bearer cdp-secret-xyz" in headers.settle["Authorization"]
+        bad_provider = CDPFacilitatorAuthProvider(cfg.cdp_api_key_id, cfg.cdp_api_key_secret)
+        with pytest.raises(ValueError):
+            bad_provider.get_auth_headers()
+
+        priv_key = ed25519.Ed25519PrivateKey.generate()
+        pem_secret = priv_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("ascii")
+        b64_secret = base64.b64encode(
+            priv_key.private_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PrivateFormat.Raw,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+
+        for secret_val in (pem_secret, b64_secret):
+            provider = CDPFacilitatorAuthProvider(cfg.cdp_api_key_id, secret_val)
+            headers = provider.get_auth_headers()
+            assert headers.verify["X-CDP-API-KEY-ID"] == "cdp-key-id-123"
+            assert headers.settle["Authorization"].startswith("Bearer ey")
+            token = headers.settle["Authorization"][len("Bearer "):]
+            assert len(token.split(".")) == 3
 
     def test_cdp_jwt_signing_ed25519_and_mainnet_url_override(self, monkeypatch):
         """Generates valid Ed25519 signed JWT for CDP and overrides FACILITATOR_URL on Base Mainnet."""

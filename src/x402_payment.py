@@ -306,6 +306,24 @@ class X402Config(BaseModel):
         """Returns True if both CDP API key ID and secret are configured."""
         return bool(self.cdp_api_key_id and self.cdp_api_key_secret)
 
+    def validate_payout_address(self) -> None:
+        """
+        Validates that `pay_to_address` is a non-empty, valid, non-zero, non-burn EVM address
+        when x402 payments are enabled. Raises ValueError on invalid payout configuration.
+        """
+        if not self.enabled:
+            return
+        addr = str(self.pay_to_address or "").strip()
+        if not addr or not Web3.is_address(addr):
+            raise ValueError(
+                "PAY_TO_ADDRESS must be a valid non-empty EVM address when X402_ENABLED=true."
+            )
+        normalized = Web3.to_checksum_address(addr).lower()
+        if normalized in ("0x" + "0" * 40, DEFAULT_PAY_TO_ADDRESS.lower()):
+            raise ValueError(
+                f"PAY_TO_ADDRESS cannot be the zero or placeholder burn address ({addr}) when X402_ENABLED=true."
+            )
+
     @property
     def chain_id(self) -> int:
         """Returns numeric EVM chain ID resolved from network CAIP-2 profile or string."""
@@ -337,7 +355,7 @@ class CDPFacilitatorAuthProvider:
     """
     Authentication provider for Coinbase Developer Platform (CDP) x402 Facilitator.
     Generates required Bearer JWT (EdDSA / ES256) and CDP key ID headers across facilitator endpoints.
-    Falls back gracefully to raw bearer token when api_key_secret is not a cryptographic key.
+    Raises ValueError if api_key_secret cannot be parsed as a valid signing key or JWT signing fails.
     """
 
     def __init__(self, api_key_id: str, api_key_secret: str):
@@ -411,7 +429,13 @@ class CDPFacilitatorAuthProvider:
                 pass
 
         if key is None or alg is None:
-            return f"Bearer {self.api_key_secret}"
+            logger.warning(
+                "CDP JWT generation failed: unable to parse signing key (key_id=%s)",
+                self.api_key_id or "<unset>",
+            )
+            raise ValueError(
+                "Failed to generate CDP JWT bearer token: invalid signing key or signing error"
+            )
 
         try:
             now = int(time.time())
@@ -442,13 +466,23 @@ class CDPFacilitatorAuthProvider:
                 r, s = utils.decode_dss_signature(der_sig)
                 sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
             else:
-                return f"Bearer {self.api_key_secret}"
+                logger.warning(
+                    "CDP JWT generation failed: unsupported signing key type (%s)",
+                    type(key).__name__,
+                )
+                raise ValueError(
+                    "Failed to generate CDP JWT bearer token: invalid signing key or signing error"
+                )
 
             s_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
             return f"Bearer {h_b64}.{p_b64}.{s_b64}"
+        except ValueError:
+            raise
         except Exception as exc:
-            logger.warning("CDP JWT generation failed, falling back to raw bearer: %s", exc)
-            return f"Bearer {self.api_key_secret}"
+            logger.warning("CDP JWT generation failed (%s)", type(exc).__name__)
+            raise ValueError(
+                "Failed to generate CDP JWT bearer token: invalid signing key or signing error"
+            ) from exc
 
     def get_auth_headers_dict(self) -> Dict[str, Dict[str, str]]:
         """

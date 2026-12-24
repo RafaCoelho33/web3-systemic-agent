@@ -957,6 +957,7 @@ class TestSection5FastAPIPaidMode:
             storage=storage,
             x402_config=x402_config,
             facilitator=facilitator,
+            public_evaluate_only=False,
         )
         client = TestClient(app)
         return app, client, storage, facilitator, mock_engine

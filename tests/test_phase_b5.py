@@ -880,7 +880,7 @@ class TestSection3FastAPIEndpointAndExports:
             assert hasattr(root_api_module, sym), f"root api.py missing {sym}"
 
     def test_post_governance_audit_proposals_endpoint_curated_success(self, temp_storage):
-        app = create_app(storage=temp_storage)
+        app = create_app(storage=temp_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         async def mock_eval_det(condition, context):
@@ -912,7 +912,7 @@ class TestSection3FastAPIEndpointAndExports:
             assert report1["alert_level"] in ("CRITICAL", "WARNING", "INFO")
 
     def test_post_governance_audit_proposals_endpoint_empty_request_uses_defaults(self, temp_storage):
-        app = create_app(storage=temp_storage)
+        app = create_app(storage=temp_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         async def mock_eval_det(condition, context):
@@ -930,7 +930,7 @@ class TestSection3FastAPIEndpointAndExports:
             assert len(data) == 3  # default limit is 3
 
     def test_post_governance_audit_proposals_endpoint_invalid_limit_returns_422(self, temp_storage):
-        app = create_app(storage=temp_storage)
+        app = create_app(storage=temp_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         resp = client.post("/governance/audit-proposals", json={"limit": 50})
@@ -939,7 +939,7 @@ class TestSection3FastAPIEndpointAndExports:
     def test_post_governance_audit_proposals_is_free_when_x402_enabled(self, temp_storage):
         # Even with X402 enabled, diagnostic /governance route is free without payment header
         cfg = X402Config(enabled=True)
-        app = create_app(storage=temp_storage, x402_config=cfg)
+        app = create_app(storage=temp_storage, x402_config=cfg, public_evaluate_only=False)
         client = TestClient(app)
 
         async def mock_eval_det(condition, context):
@@ -955,7 +955,7 @@ class TestSection3FastAPIEndpointAndExports:
             assert resp.status_code != 402
 
     def test_root_service_discovery_endpoint(self, temp_storage):
-        app = create_app(storage=temp_storage)
+        app = create_app(storage=temp_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         resp = client.get("/")

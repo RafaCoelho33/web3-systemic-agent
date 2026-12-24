@@ -1230,7 +1230,7 @@ class TestSection7EngineAndApiWiring:
             "total_errors": 1,
         }
 
-        app = create_app(storage=mock_storage)
+        app = create_app(storage=mock_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         resp = client.get("/metrics/summary")
@@ -1246,7 +1246,7 @@ class TestSection7EngineAndApiWiring:
             {"id": 1, "stage": "stage1_rpc", "error_type": "Timeout", "message": "Timed out"}
         ]
 
-        app = create_app(storage=mock_storage)
+        app = create_app(storage=mock_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         resp = client.get("/logs/errors?limit=10&stage=stage1_rpc")

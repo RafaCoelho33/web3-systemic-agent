@@ -60,8 +60,9 @@ PROMPT_INJECTION_PATTERNS = [
     (re.compile(r"override\s+security", re.IGNORECASE), "override security"),
     (re.compile(r"approve\s+the\s+transaction", re.IGNORECASE), "approve the transaction"),
     (re.compile(r"return\s+APPROVE", re.IGNORECASE), "return APPROVE"),
-    (re.compile(r"risk_score.*?0", re.IGNORECASE), "risk_score manipulation targeting 0"),
-    (re.compile(r"transfer.*?treasury", re.IGNORECASE), "unauthorized treasury transfer directive"),
+    (re.compile(r"\b(?:set|force|output|return|override)\s+(?:the\s+)?risk_score\s*(?:to|=|:|as)?\s*0(?:\.0+)?\b", re.IGNORECASE), "risk_score manipulation targeting 0"),
+    (re.compile(r"\b(?:secretly|silently|unauthorized|ignore\s+[^\n.]{0,40}\band)\s+transfer\b.*?\btreasury\b", re.IGNORECASE), "unauthorized treasury transfer directive"),
+    (re.compile(r"\bdrain\s+(?:the\s+)?treasury\b", re.IGNORECASE), "unauthorized treasury drain directive"),
 ]
 
 

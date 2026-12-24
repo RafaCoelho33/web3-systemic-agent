@@ -790,9 +790,15 @@ class GeminiSemanticEvaluator:
                         )
                         if any(tok in exc_str for tok in error_tokens):
                             quota_tokens = ("429", "RESOURCE_EXHAUSTED", "QUOTA")
+                            not_found_tokens = ("404", "NOT_FOUND")
+                            unavailable_tokens = ("503", "UNAVAILABLE")
                             if any(qtok in exc_str for qtok in quota_tokens):
                                 cooldown_sec = parse_retry_delay_seconds(exc_str)
                                 self._model_cooldown_until[candidate_model] = time.monotonic() + cooldown_sec
+                            elif any(nftok in exc_str for nftok in not_found_tokens):
+                                self._model_cooldown_until[candidate_model] = time.monotonic() + 1800.0
+                            elif any(utok in exc_str for utok in unavailable_tokens):
+                                self._model_cooldown_until[candidate_model] = time.monotonic() + 60.0
                             if not is_last:
                                 logger.warning(
                                     f"Gemini model '{candidate_model}' encountered error ({initial_exc}). Retrying with next candidate model."
