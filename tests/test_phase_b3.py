@@ -592,9 +592,11 @@ class TestSection3StoragePayments:
             assert key in metrics, f"Existing summary key '{key}' was lost"
 
     @pytest.mark.asyncio
-    async def test_storage_record_payment_resilience_on_closed_db(self, sample_payment_receipt):
+    async def test_storage_record_payment_resilience_on_closed_db(self, tmp_path, sample_payment_receipt):
         """Contract 3: record_payment and get_payments safely return None/[] if database is unwritable or fails."""
-        bad_storage = AgentStorage(db_path="Z:\\impossible_path_not_existing\\agent.db")
+        blocker = tmp_path / "blocker_file"
+        blocker.write_text("not a directory", encoding="utf-8")
+        bad_storage = AgentStorage(db_path=str(blocker / "agent.db"))
         result = await bad_storage.record_payment(sample_payment_receipt)
         assert result is None  # Never raises unhandled exception
 
