@@ -49,7 +49,7 @@ def test_health_endpoint_remains_unchanged(mock_storage):
 
 def test_metrics_summary_includes_background_scanner_active(mock_storage):
     """Requirement: GET /metrics/summary must include background_scanner_active bool."""
-    app = create_app(storage=mock_storage, enable_background_scanner=False)
+    app = create_app(storage=mock_storage, enable_background_scanner=False, public_evaluate_only=False)
     client = TestClient(app)
     resp = client.get("/metrics/summary")
     assert resp.status_code == 200

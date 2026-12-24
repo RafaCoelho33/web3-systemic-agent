@@ -367,20 +367,31 @@ The x402 A2A settlement cycle using **EIP-3009 (`transferWithAuthorization`)** h
 
 ```
 ├── src/
-│   ├── api.py                      # FastAPI service, x402 middleware, REST, A2A & MCP endpoints
-│   ├── mcp_server.py               # MCP server (6 tools, 4 resources, 3 prompts — stdio & HTTP)
-│   ├── engine.py                   # ConditionAgentEngine two-stage orchestrator
-│   ├── chain_inspector.py          # Stage 1 deterministic on-chain gatekeeper with FIFO cache
-│   ├── preflight_firewall.py       # Pre-sign tx firewall: Permit2, EIP-712, IPI & eth_call sim
-│   ├── source_resolver.py          # EIP-1967/Beacon proxy resolver & Sourcify/Etherscan lookup
-│   ├── discovery_hunter.py         # ActiveContractHunter 5-channel autonomous discovery engine
-│   ├── semantic_evaluator.py       # Stage 2 Gemini/OpenAI LLM evaluator with cooldown failovers
-│   ├── schemas.py                  # Pydantic v2 strict schemas and contracts
-│   ├── x402_payment.py             # x402 protocol, EIP-3009 signatures, replay defense
-│   ├── governance_connector.py     # Snapshot GraphQL connector & Discord/Slack dispatcher
-│   ├── storage.py                  # Asynchronous SQLite ledger with automatic secret redaction
-│   ├── task_worker.py              # In-memory background task worker pool
-│   └── report.py                   # Telemetry CLI reporting token costs, revenue, net profit
+│   ├── web3_systemic_agent/        # Canonical PEP 517 Python package (PyPI wheel target)
+│   │   ├── http_api/               # Modular FastAPI app, middleware, OpenAPI, rendering & routers
+│   │   │   └── routers/            # admin.py, audit.py, discovery.py, jobs.py, mcp.py
+│   │   ├── mcp/                    # MCP manifests, tools, resources, JSON-RPC handler & dry-run
+│   │   ├── payments/               # x402 config, CDP EdDSA/ES256 JWT auth, EIP-3009, gate & facilitator
+│   │   ├── settings.py             # Typed dynamic environment settings (load_settings)
+│   │   ├── evm_utils.py            # Canonical EVM selectors, honeypot heuristics & validation helpers
+│   │   ├── api.py                  # Thin FastAPI facade re-exporting http_api.app
+│   │   ├── mcp_server.py           # Thin MCP server facade & CLI entrypoint (web3-systemic-agent)
+│   │   ├── x402_payment.py         # Thin x402 payments facade re-exporting payments.*
+│   │   ├── engine.py               # ConditionAgentEngine two-stage orchestrator
+│   │   ├── chain_inspector.py      # Stage 1 deterministic on-chain gatekeeper with FIFO cache
+│   │   ├── preflight_firewall.py   # Pre-sign tx firewall: Permit2, EIP-712, IPI & eth_call sim
+│   │   ├── source_resolver.py      # EIP-1967/Beacon proxy resolver & Sourcify/Etherscan lookup
+│   │   ├── discovery_hunter.py     # ActiveContractHunter 5-channel autonomous discovery engine
+│   │   ├── semantic_evaluator.py   # Stage 2 Gemini/OpenAI LLM evaluator with cooldown failovers
+│   │   ├── schemas.py              # Pydantic v2 strict schemas and contracts
+│   │   ├── governance_connector.py # Snapshot GraphQL connector & Discord/Slack dispatcher
+│   │   ├── storage.py              # Async SQLite ledger (WAL/PRAGMAs, SQL aggregates, p95, redaction)
+│   │   ├── task_worker.py          # In-memory background task worker pool
+│   │   └── report.py               # Telemetry CLI reporting token costs, revenue, net profit
+│   └── *.py                        # Backwards-compatibility sys.modules alias shims -> web3_systemic_agent.*
+├── .github/workflows/
+│   ├── ci-cd.yml                   # PR & main pipeline: test -> docker-smoke -> deploy-render
+│   └── publish-pypi.yml            # OIDC Trusted Publishing workflow for PyPI releases
 ├── scripts/
 │   ├── active_contract_hunter.py   # 5-channel Active Contract Hunter CLI (--dry-run / --continuous)
 │   ├── register_erc8004_agent.py   # ERC-8004 Trustless Agent manifest & calldata generator
@@ -391,7 +402,8 @@ The x402 A2A settlement cycle using **EIP-3009 (`transferWithAuthorization`)** h
 │   └── setup_buyer_wallet.py       # Wallet generation and USDC balance inspection utility
 ├── integrations/
 │   └── openclaw/SKILL.md           # OpenClaw / ClawHub agent skill definition
-├── tests/                          # Automated unit, security, and integration test suite
+├── tests/                          # Automated unit, security, regression & Sepolia integration suite (706 tests)
+├── pyproject.toml                  # PEP 517 build metadata (packages = web3_systemic_agent only)
 ├── .cursorrules                    # Cursor IDE security policy enforcing Stage 1 MCP checks
 ├── smithery.yaml                   # Smithery MCP registry manifest
 ├── glama.json                      # Glama MCP directory configuration
@@ -422,29 +434,38 @@ Copy the template and provide your API keys:
 cp .env.example .env
 ```
 
-Key environment variables:
+Key environment variables & security defaults:
 ```env
-# Server
+# Server & Security Defaults
 PORT=8000
 PUBLIC_EVALUATE_ONLY=true
+TRUST_PROXY_HEADERS=false
 
 # Google Gemini API
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_FAILOVER_MODELS=gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-2.0-flash
 
-# x402 Micropayment Protocol
+# x402 Micropayment Protocol (fail-closed PAY_TO_ADDRESS validation when X402_ENABLED=true)
 PAY_TO_ADDRESS=0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61
 X402_ENABLED=true
 X402_NETWORK=eip155:8453
 X402_PRICE_EVALUATE=0.015
 X402_USE_LIVE_FACILITATOR=true
+
+# Optional MCP remote 402 auto-sign ceiling (USDC)
+X402_MAX_AUTO_SIGN_USDC=0.25
 ```
+
+> **Security Notes:**
+> * `PUBLIC_EVALUATE_ONLY=true` and `TRUST_PROXY_HEADERS=false` are enforced by default (`src/web3_systemic_agent/settings.py`) to restrict admin surfaces and prevent `X-Forwarded-For` rate-limit spoofing behind untrusted headers.
+> * `PAY_TO_ADDRESS` fails closed on startup via `validate_payout_address()` if empty, zero, or set to a burn placeholder while `X402_ENABLED=true`.
+> * `X402_MAX_AUTO_SIGN_USDC` optionally caps remote 402 challenge auto-signing in MCP client mode.
 
 ### 3. Verify MCP Server Offline
 
 ```bash
-python src/mcp_server.py --dry-run
+python -m web3_systemic_agent.mcp_server --dry-run
 ```
 
 Expected output:
@@ -462,11 +483,20 @@ Expected output:
 === All MCP self-tests PASSED successfully ===
 ```
 
-### 4. Run the Full Test Suite
+### 4. Testing, Packaging & CI/CD
+
+* **Test Suite (706 tests total):** **695 unit, security, and regression tests** + **11 live Base Sepolia integration tests** (`tests/test_integration_sepolia.py`).
 
 ```bash
+# Run unit, security, and regression tests (matches CI)
+pytest --ignore=tests/test_integration_sepolia.py -q
+
+# Run full suite including live Sepolia integration tests
 pytest
 ```
+
+* **CI/CD Pipeline (`.github/workflows/ci-cd.yml`):** Automated PR & `main` workflow executing **`test`** (`pytest`) → **`docker-smoke`** (container build, `/health` probe, and `@agentcash/discovery` smoke test) → **`deploy-render`** (on pushes to `main`).
+* **Clean PyPI Wheel (`.github/workflows/publish-pypi.yml`):** PEP 517 build (`pyproject.toml`) packages only `web3_systemic_agent*`, excluding `scripts/`, `tests/`, and legacy shims.
 
 ---
 

@@ -698,6 +698,7 @@ class TestEIP3009APIIntegration:
                 storage=storage,
                 x402_config=cfg,
                 facilitator=facilitator,
+                public_evaluate_only=False,
             )
 
             transport = httpx.ASGITransport(app=app)

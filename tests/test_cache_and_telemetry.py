@@ -35,7 +35,7 @@ from web3 import Web3
 _CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT_DIR = (
     os.path.abspath(os.path.join(_CURRENT_DIR, ".."))
-    if os.path.basename(_CURRENT_DIR) == "src"
+    if os.path.basename(_CURRENT_DIR) in ("src", "tests")
     else _CURRENT_DIR
 )
 _SRC_DIR = os.path.join(_ROOT_DIR, "src")
@@ -235,26 +235,76 @@ class TestContractSourceResolverCache:
         resolver = ContractSourceResolver()
         mock_get = AsyncMock(
             side_effect=[
-                httpx.Response(status_code=404),
+                httpx.Response(status_code=503),
                 None,
                 _make_sourcify_response("RecoveredContract"),
             ]
         )
         resolver._get_request = mock_get  # type: ignore[method-assign]
 
-        res_404 = await resolver.fetch_verified_source(8453, ADDR_A)
-        assert res_404["verified"] is False
+        res_503 = await resolver.fetch_verified_source(8453, ADDR_A)
+        assert res_503["verified"] is False
         assert len(resolver._source_cache) == 0
+        assert len(resolver._negative_cache) == 0
 
         res_err = await resolver.fetch_verified_source(8453, ADDR_A)
         assert res_err["verified"] is False
         assert len(resolver._source_cache) == 0
+        assert len(resolver._negative_cache) == 0
 
         res_ok = await resolver.fetch_verified_source(8453, ADDR_A)
         assert res_ok["verified"] is True
         assert res_ok["contract_names"] == ["RecoveredContract"]
         assert mock_get.await_count == 3
         assert len(resolver._source_cache) == 1
+        assert len(resolver._negative_cache) == 0
+
+    @pytest.mark.asyncio
+    async def test_negative_cache_404_ttl_behavior(self, monkeypatch):
+        for key in ("ETHERSCAN_API_KEY", "ETHERSCAN_API_KEY_8453", "BASESCAN_API_KEY"):
+            monkeypatch.delenv(key, raising=False)
+
+        # With negative_cache_ttl > 0, non-transient 404 is cached in _negative_cache
+        resolver_cached = ContractSourceResolver(negative_cache_ttl=300.0)
+        mock_get_cached = AsyncMock(
+            side_effect=[
+                httpx.Response(status_code=404),
+                _make_sourcify_response("ShouldNotBeFetched"),
+            ]
+        )
+        resolver_cached._get_request = mock_get_cached  # type: ignore[method-assign]
+
+        res1 = await resolver_cached.fetch_verified_source(8453, ADDR_A)
+        assert res1["verified"] is False
+        assert len(resolver_cached._source_cache) == 0
+        assert len(resolver_cached._negative_cache) == 1
+
+        res2 = await resolver_cached.fetch_verified_source(8453, ADDR_A)
+        assert res2["verified"] is False
+        assert mock_get_cached.await_count == 1
+        assert len(resolver_cached._negative_cache) == 1
+
+        # With negative_cache_ttl == 0, non-transient 404 is NOT cached
+        resolver_uncached = ContractSourceResolver(negative_cache_ttl=0.0)
+        mock_get_uncached = AsyncMock(
+            side_effect=[
+                httpx.Response(status_code=404),
+                _make_sourcify_response("RecoveredAfter404"),
+            ]
+        )
+        resolver_uncached._get_request = mock_get_uncached  # type: ignore[method-assign]
+
+        res3 = await resolver_uncached.fetch_verified_source(8453, ADDR_A)
+        assert res3["verified"] is False
+        assert len(resolver_uncached._source_cache) == 0
+        assert len(resolver_uncached._negative_cache) == 0
+
+        res4 = await resolver_uncached.fetch_verified_source(8453, ADDR_A)
+        assert res4["verified"] is True
+        assert res4["contract_names"] == ["RecoveredAfter404"]
+        assert mock_get_uncached.await_count == 2
+        assert len(resolver_uncached._source_cache) == 1
+        assert len(resolver_uncached._negative_cache) == 0
 
 
 # =====================================================================

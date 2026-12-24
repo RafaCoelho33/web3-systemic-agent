@@ -845,11 +845,13 @@ class TestSection4StorageAndErrorLog:
         assert metrics["total_errors"] == 0
 
     @pytest.mark.asyncio
-    async def test_storage_resilience_unwritable_path(self, base_payload):
+    async def test_storage_resilience_unwritable_path(self, tmp_path, base_payload):
         """Contract 4: AgentStorage never raises on invalid or unwritable paths; returns None gracefully."""
         storage_mod = get_storage_module()
-        # Non-writable / impossible path on Windows
-        bad_storage = storage_mod.AgentStorage(db_path="Z:\\impossible_path_not_existing\\agent.db")
+        # Cross-platform impossible path: parent is a regular file, not a directory
+        blocker = tmp_path / "blocker_file"
+        blocker.write_text("not a directory", encoding="utf-8")
+        bad_storage = storage_mod.AgentStorage(db_path=str(blocker / "agent.db"))
 
         resp = FinalAgentResponse(
             rule_id=base_payload.rule_id,
@@ -1230,7 +1232,7 @@ class TestSection7EngineAndApiWiring:
             "total_errors": 1,
         }
 
-        app = create_app(storage=mock_storage)
+        app = create_app(storage=mock_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         resp = client.get("/metrics/summary")
@@ -1246,7 +1248,7 @@ class TestSection7EngineAndApiWiring:
             {"id": 1, "stage": "stage1_rpc", "error_type": "Timeout", "message": "Timed out"}
         ]
 
-        app = create_app(storage=mock_storage)
+        app = create_app(storage=mock_storage, public_evaluate_only=False)
         client = TestClient(app)
 
         resp = client.get("/logs/errors?limit=10&stage=stage1_rpc")

@@ -41,9 +41,10 @@ Homepage = "https://web3-systemic-agent.onrender.com"
 Repository = "https://github.com/RafaCoelho33/web3-systemic-agent"
 
 [project.scripts]
-web3-systemic-agent = "src.mcp_server:main"
-web3-systemic-agent-mcp = "src.mcp_server:main"
+web3-systemic-agent = "web3_systemic_agent.mcp_server:main"
+web3-systemic-agent-mcp = "web3_systemic_agent.mcp_server:main"
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["src*", "scripts*"]
+where = ["src"]
+include = ["web3_systemic_agent*"]
+exclude = ["scripts*", "tests*", "test_*"]

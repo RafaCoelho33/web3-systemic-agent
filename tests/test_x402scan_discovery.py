@@ -706,8 +706,9 @@ class TestX402ScanFullCrawlSimulation:
         assert all(code != 429 for _, _, _, code in observed_statuses)
 
     def test_explicit_rate_limit_per_minute_2_still_enforces_429_on_third_request(
-        self, temp_storage: AgentStorage
+        self, temp_storage: AgentStorage, monkeypatch: pytest.MonkeyPatch
     ):
+        monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
         app = _build_app(
             temp_storage,
             public_evaluate_only=True,
@@ -905,13 +906,24 @@ class TestCDPFactilitatorSDKAuthWiring:
     def test_sdk_facilitator_client_preserves_cdp_auth_headers_on_supported_verify_settle(
         self,
     ):
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
         from src.x402_payment import (
             CDPFacilitatorAuthProvider,
             CDP_MAINNET_FACILITATOR_URL,
             _build_sdk_facilitator_client,
         )
 
-        auth = CDPFacilitatorAuthProvider("test-cdp-key-id", "test-cdp-secret")
+        priv_key = ed25519.Ed25519PrivateKey.generate()
+        ed25519_b64 = base64.b64encode(
+            priv_key.private_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PrivateFormat.Raw,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        ).decode("ascii")
+        auth = CDPFacilitatorAuthProvider("test-cdp-key-id", ed25519_b64)
         fac = _build_sdk_facilitator_client(
             CDP_MAINNET_FACILITATOR_URL, auth_provider=auth
         )

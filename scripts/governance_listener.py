@@ -112,6 +112,7 @@ async def run_listener(
         engine = ConditionAgentEngine(semantic_evaluator=evaluator)
     else:
         engine = ConditionAgentEngine()
+    await engine.storage.initialize()
     connector = SnapshotGovernanceConnector(default_chain_id=ChainId.BASE_SEPOLIA)
 
     if curated:

@@ -1,6 +1,6 @@
 """
 Root entry point for the Web3 Condition-Action Trigger Agent HTTP API.
-Re-exports the FastAPI app from src.api and provides CLI execution via uvicorn.
+Re-exports the FastAPI app from web3_systemic_agent.api and provides CLI execution via uvicorn.
 """
 
 import sys
@@ -22,6 +22,32 @@ for p in (ROOT_DIR, SRC_DIR):
         sys.path.insert(0, p)
 
 try:
+    from web3_systemic_agent.api import (
+        app,
+        create_app,
+        HealthCheckResponse,
+        RuleValidationResponse,
+        ServiceDiscoveryResponse,
+    )
+    from web3_systemic_agent.task_worker import AgentWorkerPool, JobStore, JobStatus, JobRecord
+    from web3_systemic_agent.storage import AgentStorage
+    from web3_systemic_agent.schemas import PaymentReceipt
+    from web3_systemic_agent.x402_payment import (
+        X402Config,
+        MockX402Facilitator,
+        HTTPX402Facilitator,
+        get_x402_facilitator,
+        NETWORK_PROFILES,
+        get_network_profile,
+    )
+    from web3_systemic_agent.governance_connector import (
+        SnapshotGovernanceConnector,
+        GovernanceProposal,
+        GovernanceAuditReport,
+        GovernanceScanRequest,
+        get_curated_dao_proposals,
+    )
+except ImportError:
     from src.api import (
         app,
         create_app,
@@ -41,32 +67,6 @@ try:
         get_network_profile,
     )
     from src.governance_connector import (
-        SnapshotGovernanceConnector,
-        GovernanceProposal,
-        GovernanceAuditReport,
-        GovernanceScanRequest,
-        get_curated_dao_proposals,
-    )
-except ImportError:
-    from api import (
-        app,
-        create_app,
-        HealthCheckResponse,
-        RuleValidationResponse,
-        ServiceDiscoveryResponse,
-    )
-    from task_worker import AgentWorkerPool, JobStore, JobStatus, JobRecord
-    from storage import AgentStorage
-    from schemas import PaymentReceipt
-    from x402_payment import (
-        X402Config,
-        MockX402Facilitator,
-        HTTPX402Facilitator,
-        get_x402_facilitator,
-        NETWORK_PROFILES,
-        get_network_profile,
-    )
-    from governance_connector import (
         SnapshotGovernanceConnector,
         GovernanceProposal,
         GovernanceAuditReport,

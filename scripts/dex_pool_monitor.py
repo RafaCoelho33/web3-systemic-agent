@@ -43,7 +43,6 @@ import re
 import sys
 import time
 from typing import Dict, Any, Optional, List, Tuple, Union
-from unittest.mock import AsyncMock, MagicMock
 
 # Guarded dotenv loading: skipped during pytest execution or if python-dotenv not installed
 if "pytest" not in sys.modules:
@@ -810,10 +809,10 @@ async def scan_pool_events(
 
     raw_logs.sort(key=log_sort_key, reverse=True)
 
-    discovered: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = []
 
     for dex_name, log in raw_logs:
-        if len(discovered) >= limit:
+        if len(candidates) >= limit:
             break
 
         topics = log.get("topics", []) if isinstance(log, dict) else getattr(log, "topics", [])
@@ -840,15 +839,7 @@ async def scan_pool_events(
             extra_meta = {"fee": fee, "tick_spacing": tick_spacing}
 
         target_token, base_token, pair_name = identify_target_token(token0, token1)
-
-        # Retrieve bytecode of the target unverified token
-        try:
-            bytecode = await w3.eth.get_code(target_token)
-        except Exception as exc:
-            logger.warning(f"Failed to fetch bytecode for target token {target_token}: {exc}")
-            bytecode = b""
-
-        discovered.append({
+        candidates.append({
             "dex": dex_name,
             "block_number": int(block_num or 0),
             "tx_hash": tx_hash,
@@ -858,11 +849,31 @@ async def scan_pool_events(
             "target_token": target_token,
             "base_token": base_token,
             "pair_name": pair_name,
-            "bytecode": bytecode,
             "extra_meta": extra_meta,
         })
+
+    if not candidates:
+        return []
+
+    # Retrieve bytecodes of target unverified tokens concurrently (bounded)
+    sem = asyncio.Semaphore(8)
+
+    async def _fetch_code(target_token: str) -> Any:
+        async with sem:
+            try:
+                return await w3.eth.get_code(target_token)
+            except Exception as exc:
+                logger.warning(f"Failed to fetch bytecode for target token {target_token}: {exc}")
+                return b""
+
+    bytecodes = await asyncio.gather(*(_fetch_code(c["target_token"]) for c in candidates))
+
+    discovered: List[Dict[str, Any]] = []
+    for candidate, bytecode in zip(candidates, bytecodes):
+        candidate["bytecode"] = bytecode
+        discovered.append(candidate)
         logger.info(
-            f"Discovered {dex_name} pool: {pair_name} ({pool_address}) at block {block_num}"
+            f"Discovered {candidate['dex']} pool: {candidate['pair_name']} ({candidate['pool_address']}) at block {candidate['block_number']}"
         )
 
     return discovered
@@ -1176,6 +1187,8 @@ async def get_latest_block_number(w3: Any) -> int:
 
 def create_mock_w3(mock_pools: Optional[List[Dict[str, Any]]] = None) -> Any:
     """Creates a mock AsyncWeb3 connection preloaded with synthetic event logs."""
+    from unittest.mock import AsyncMock, MagicMock
+
     pools = mock_pools if mock_pools is not None else get_curated_mock_pools()
     mock_w3 = MagicMock()
     mock_w3.is_connected = AsyncMock(return_value=True)
@@ -1236,20 +1249,29 @@ def create_mock_w3(mock_pools: Optional[List[Dict[str, Any]]] = None) -> Any:
     return mock_w3
 
 
-async def run_dex_monitor(args: argparse.Namespace) -> List[Dict[str, Any]]:
+async def run_dex_monitor(
+    args: argparse.Namespace,
+    storage: Optional[AgentStorage] = None,
+    engine: Optional[ConditionAgentEngine] = None,
+    evaluator: Optional[Any] = None,
+    w3: Optional[AsyncWeb3] = None,
+) -> List[Dict[str, Any]]:
     """Executes a single cycle scan and audit for DEX liquidity pools."""
     db_path = getattr(args, "db_path", None)
-    storage = AgentStorage(db_path=db_path)
-    await storage.initialize()
+    if storage is None:
+        storage = AgentStorage(db_path=db_path)
+        await storage.initialize()
 
     # Use simulated semantic evaluator during offline dry-run or when configured
-    evaluator = DexSemanticEvaluator() if getattr(args, "dry_run", False) else get_semantic_evaluator()
+    if evaluator is None:
+        evaluator = DexSemanticEvaluator() if getattr(args, "dry_run", False) else get_semantic_evaluator()
     rpc_url = getattr(args, "rpc_url", None) or os.getenv("RPC_URL_8453", DEFAULT_BASE_RPC)
-    engine = ConditionAgentEngine(
-        rpc_url=rpc_url,
-        semantic_evaluator=evaluator,
-        storage=storage,
-    )
+    if engine is None:
+        engine = ConditionAgentEngine(
+            rpc_url=rpc_url,
+            semantic_evaluator=evaluator,
+            storage=storage,
+        )
 
     webhook_url = getattr(args, "webhook_url", None)
     webhook_dispatcher = DexWebhookAlertDispatcher(webhook_url=webhook_url) if webhook_url else None
@@ -1270,7 +1292,8 @@ async def run_dex_monitor(args: argparse.Namespace) -> List[Dict[str, Any]]:
         return results
 
     # Live RPC Discovery
-    w3 = AsyncWeb3(AsyncHTTPProvider(rpc_url))
+    if w3 is None:
+        w3 = AsyncWeb3(AsyncHTTPProvider(rpc_url))
     try:
         is_conn = await w3.is_connected()
         if not is_conn:
@@ -1319,6 +1342,16 @@ async def run_continuous_monitor(args: argparse.Namespace) -> None:
     except Exception:
         last_scanned = 0
 
+    db_path = getattr(args, "db_path", None)
+    storage = AgentStorage(db_path=db_path)
+    await storage.initialize()
+    evaluator = DexSemanticEvaluator() if getattr(args, "dry_run", False) else get_semantic_evaluator()
+    engine = ConditionAgentEngine(
+        rpc_url=rpc_url,
+        semantic_evaluator=evaluator,
+        storage=storage,
+    )
+
     while True:
         try:
             current_block = await get_latest_block_number(w3)
@@ -1328,7 +1361,13 @@ async def run_continuous_monitor(args: argparse.Namespace) -> None:
                 logger.info(f"Polling blocks {from_b} to {to_b}...")
                 scan_args = argparse.Namespace(**vars(args))
                 scan_args.blocks = to_b - from_b + 1
-                await run_dex_monitor(scan_args)
+                await run_dex_monitor(
+                    scan_args,
+                    storage=storage,
+                    engine=engine,
+                    evaluator=evaluator,
+                    w3=w3,
+                )
                 last_scanned = to_b
             else:
                 logger.debug(f"No new blocks produced (current: {current_block}). Waiting...")
