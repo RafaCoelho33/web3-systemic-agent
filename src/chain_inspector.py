@@ -5,6 +5,7 @@ Interacts with EVM blockchains via AsyncWeb3 to evaluate on-chain conditions
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import sys
@@ -28,6 +29,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 BYTECODE_CACHE_MAX = 1024
+WEB3_CACHE_MAX = 64
 
 
 class ChainInspector:
@@ -37,6 +39,7 @@ class ChainInspector:
     """
 
     BYTECODE_CACHE_MAX = BYTECODE_CACHE_MAX
+    WEB3_CACHE_MAX = WEB3_CACHE_MAX
 
     DEFAULT_RPCS = {
         8453: "https://mainnet.base.org",
@@ -109,9 +112,36 @@ class ChainInspector:
         if use_cache and cache_key in cls._web3_cache:
             return cls._web3_cache[cache_key]
         w3_instance = AsyncWeb3(AsyncHTTPProvider(url))
-        if use_cache:
+        if use_cache and cls.WEB3_CACHE_MAX > 0:
+            while len(cls._web3_cache) >= cls.WEB3_CACHE_MAX:
+                oldest_key = next(iter(cls._web3_cache))
+                cls._web3_cache.pop(oldest_key, None)
             cls._web3_cache[cache_key] = w3_instance
         return w3_instance
+
+    @classmethod
+    async def close_all_clients(cls) -> None:
+        """Cleanly disconnects/closes all cached AsyncWeb3 providers and clears _web3_cache."""
+        clients = list(cls._web3_cache.values())
+        cls._web3_cache.clear()
+        for w3 in clients:
+            provider = getattr(w3, "provider", None)
+            targets = [t for t in (provider, w3) if t is not None]
+            for target in targets:
+                closed = False
+                for method_name in ("disconnect", "close"):
+                    method = getattr(target, method_name, None)
+                    if callable(method):
+                        try:
+                            res = method()
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception as exc:
+                            logger.debug(f"Error closing Web3 provider client: {exc}")
+                        closed = True
+                        break
+                if closed and target is provider:
+                    break
 
     def __init__(
         self,
@@ -186,7 +216,11 @@ class ChainInspector:
         observed: Dict[str, Any] = {"target_address": target_addr}
 
         try:
-            if not condition.check_native_balance and cache_key in self._bytecode_cache:
+            if (
+                self.use_cache
+                and not condition.check_native_balance
+                and cache_key in self._bytecode_cache
+            ):
                 code = self._bytecode_cache[cache_key]
                 observed["is_contract"] = len(code) > 0
                 observed["rpc_url_index"] = 0
@@ -210,7 +244,8 @@ class ChainInspector:
                         if isinstance(balance_res, Exception):
                             raise balance_res
 
-                        self._set_bytecode_cache(cache_key, code_res)
+                        if self.use_cache:
+                            self._set_bytecode_cache(cache_key, code_res)
                         observed["is_contract"] = len(code_res) > 0
                         observed["native_balance_wei"] = balance_res
                         observed["native_balance_eth"] = float(w3.from_wei(balance_res, "ether"))
@@ -225,7 +260,8 @@ class ChainInspector:
                             )
                     else:
                         code = await w3.eth.get_code(target_addr)
-                        self._set_bytecode_cache(cache_key, code)
+                        if self.use_cache:
+                            self._set_bytecode_cache(cache_key, code)
                         observed["is_contract"] = len(code) > 0
 
                     observed["rpc_url_index"] = i

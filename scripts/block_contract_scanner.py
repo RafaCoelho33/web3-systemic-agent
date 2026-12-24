@@ -29,7 +29,7 @@ import os
 import re
 import sys
 import time
-from typing import Dict, Any, Optional, List, Union
+from typing import Dict, Any, Optional, List, Tuple, Union
 from unittest.mock import AsyncMock, MagicMock
 
 # Guarded dotenv loading: skipped during pytest execution or if python-dotenv not installed
@@ -334,50 +334,35 @@ async def scan_recent_blocks(
     from_block = max(0, latest_block_num - num_blocks + 1)
     logger.info(f"Scanning blocks {from_block} to {latest_block_num} (total {num_blocks} blocks, limit {limit})...")
 
-    discovered: List[Dict[str, Any]] = []
+    sem = asyncio.Semaphore(8)
 
-    # Iterate from newest to oldest block
-    for b_num in range(latest_block_num, from_block - 1, -1):
-        if len(discovered) >= limit:
-            break
+    async def _fetch_block(b_num: int) -> Tuple[int, Any]:
+        async with sem:
+            try:
+                block = await w3.eth.get_block(b_num, full_transactions=True)
+                return b_num, block
+            except Exception as exc:
+                logger.warning(f"Could not retrieve block {b_num}: {exc}")
+                return b_num, None
 
-        try:
-            block = await w3.eth.get_block(b_num, full_transactions=True)
-        except Exception as exc:
-            logger.warning(f"Could not retrieve block {b_num}: {exc}")
-            continue
+    async def _inspect_tx(b_num: int, tx: Any) -> Optional[Dict[str, Any]]:
+        tx_h = tx.get("hash") if isinstance(tx, dict) else getattr(tx, "hash", None)
+        if not tx_h:
+            return None
 
-        if not block:
-            continue
+        tx_hash_str = tx_h.hex() if hasattr(tx_h, "hex") else str(tx_h)
+        from_addr = tx.get("from") if isinstance(tx, dict) else getattr(tx, "from", "")
+        tx_input = tx.get("input") if isinstance(tx, dict) else getattr(tx, "input", "0x")
 
-        raw_txs = block.get("transactions", []) if isinstance(block, dict) else getattr(block, "transactions", [])
-
-        for tx in raw_txs:
-            if len(discovered) >= limit:
-                break
-
-            # In EVM, contract creation transactions have tx.to is None
-            to_addr = tx.get("to") if isinstance(tx, dict) else getattr(tx, "to", None)
-            if to_addr is not None:
-                continue
-
-            # Extract transaction hash
-            tx_h = tx.get("hash") if isinstance(tx, dict) else getattr(tx, "hash", None)
-            if not tx_h:
-                continue
-
-            tx_hash_str = tx_h.hex() if hasattr(tx_h, "hex") else str(tx_h)
-            from_addr = tx.get("from") if isinstance(tx, dict) else getattr(tx, "from", "")
-            tx_input = tx.get("input") if isinstance(tx, dict) else getattr(tx, "input", "0x")
-
+        async with sem:
             try:
                 receipt = await w3.eth.get_transaction_receipt(tx_h)
             except Exception as exc:
                 logger.warning(f"Failed to fetch transaction receipt for {tx_hash_str}: {exc}")
-                continue
+                return None
 
             if not receipt:
-                continue
+                return None
 
             contract_addr = (
                 receipt.get("contractAddress")
@@ -386,7 +371,7 @@ async def scan_recent_blocks(
             )
 
             if not contract_addr or not Web3.is_address(contract_addr):
-                continue
+                return None
 
             checksummed_addr = Web3.to_checksum_address(contract_addr)
 
@@ -395,20 +380,60 @@ async def scan_recent_blocks(
                 bytecode = await w3.eth.get_code(checksummed_addr)
             except Exception as exc:
                 logger.warning(f"Failed to fetch bytecode for {checksummed_addr}: {exc}")
-                continue
+                return None
 
             if not bytecode or bytecode in (b"", b"\x00", "0x", "0x0"):
-                continue
+                return None
 
-            discovered.append({
+            return {
                 "block_number": b_num,
                 "tx_hash": tx_hash_str,
                 "contract_address": checksummed_addr,
                 "deployer": from_addr,
                 "bytecode": bytecode,
                 "tx_input": tx_input,
-            })
-            logger.info(f"Discovered contract deployment: {checksummed_addr} at block {b_num}")
+            }
+
+    block_nums = list(range(latest_block_num, from_block - 1, -1))
+    discovered: List[Dict[str, Any]] = []
+
+    # Process blocks in bounded chunks from newest to oldest, preserving deterministic order
+    for i in range(0, len(block_nums), 8):
+        if len(discovered) >= limit:
+            break
+
+        chunk_nums = block_nums[i : i + 8]
+        fetched_blocks = await asyncio.gather(*(_fetch_block(b_num) for b_num in chunk_nums))
+
+        candidates: List[Tuple[int, Any]] = []
+        for b_num, block in fetched_blocks:
+            if not block:
+                continue
+            raw_txs = block.get("transactions", []) if isinstance(block, dict) else getattr(block, "transactions", [])
+            for tx in raw_txs:
+                # In EVM, contract creation transactions have tx.to is None
+                to_addr = tx.get("to") if isinstance(tx, dict) else getattr(tx, "to", None)
+                if to_addr is not None:
+                    continue
+                tx_h = tx.get("hash") if isinstance(tx, dict) else getattr(tx, "hash", None)
+                if not tx_h:
+                    continue
+                candidates.append((b_num, tx))
+
+        idx = 0
+        while idx < len(candidates) and len(discovered) < limit:
+            remaining = limit - len(discovered)
+            batch = candidates[idx : idx + remaining]
+            idx += remaining
+            inspected = await asyncio.gather(*(_inspect_tx(b_num, tx) for b_num, tx in batch))
+            for item in inspected:
+                if item is not None:
+                    discovered.append(item)
+                    logger.info(
+                        f"Discovered contract deployment: {item['contract_address']} at block {item['block_number']}"
+                    )
+                    if len(discovered) >= limit:
+                        break
 
     return discovered
 

@@ -66,6 +66,8 @@ except ImportError:
 
 from web3 import AsyncHTTPProvider, AsyncWeb3, Web3
 
+_ORIGINAL_ASYNC_WEB3 = AsyncWeb3
+
 try:
     from src.chain_inspector import ChainInspector
     from src.engine import ConditionAgentEngine
@@ -246,6 +248,43 @@ class ActiveContractHunter:
         ).rstrip("/")
         self.max_seen_cache = max(1, int(max_seen_cache))
         self._seen_targets: Dict[str, float] = {}
+        self._snapshot_connector: Optional[SnapshotGovernanceConnector] = None
+        self._webhook_dispatcher: Optional[WebhookAlertDispatcher] = None
+
+    def _get_w3(self) -> Any:
+        """Returns a reusable AsyncWeb3 via ChainInspector, preserving AsyncWeb3 test patches."""
+        if AsyncWeb3 is not _ORIGINAL_ASYNC_WEB3:
+            return AsyncWeb3(AsyncHTTPProvider(self.rpc_url))
+        return ChainInspector._get_or_create_w3(
+            CHAIN_ID_BASE_MAINNET, self.rpc_url, use_cache=True
+        )
+
+    def _get_snapshot_connector(self) -> SnapshotGovernanceConnector:
+        """Returns a reusable SnapshotGovernanceConnector instance across hunt cycles."""
+        if (
+            self._snapshot_connector is None
+            or self._snapshot_connector.client is not self.http_client
+        ):
+            self._snapshot_connector = SnapshotGovernanceConnector(
+                default_chain_id=ChainId.BASE_MAINNET,
+                client=self.http_client,
+            )
+        return self._snapshot_connector
+
+    def _get_webhook_dispatcher(self) -> WebhookAlertDispatcher:
+        """Returns a reusable WebhookAlertDispatcher instance across hunt cycles."""
+        if (
+            self._webhook_dispatcher is None
+            or self._webhook_dispatcher.webhook_url != self.webhook_url
+            or self._webhook_dispatcher.public_api_url != self.public_api_url
+            or self._webhook_dispatcher.client is not self.http_client
+        ):
+            self._webhook_dispatcher = WebhookAlertDispatcher(
+                webhook_url=self.webhook_url,
+                public_api_url=self.public_api_url,
+                client=self.http_client,
+            )
+        return self._webhook_dispatcher
 
     def _is_seen(self, key: str) -> bool:
         return key in self._seen_targets
@@ -504,7 +543,7 @@ class ActiveContractHunter:
         elif dry_run:
             target_w3 = create_mock_block_w3()
         else:
-            target_w3 = AsyncWeb3(AsyncHTTPProvider(self.rpc_url))
+            target_w3 = self._get_w3()
 
         try:
             discovered = await scan_recent_blocks(
@@ -578,7 +617,7 @@ class ActiveContractHunter:
         if dry_run and w3 is None:
             discovered = get_curated_mock_pools()
         else:
-            target_w3 = w3 if w3 is not None else AsyncWeb3(AsyncHTTPProvider(self.rpc_url))
+            target_w3 = w3 if w3 is not None else self._get_w3()
             try:
                 latest_block = await get_latest_block_number(target_w3)
                 from_block = max(0, latest_block - max(1, blocks) + 1)
@@ -795,7 +834,7 @@ class ActiveContractHunter:
             return []
 
         active_engine = engine or self._get_engine(dry_run=dry_run)
-        connector = SnapshotGovernanceConnector(default_chain_id=ChainId.BASE_MAINNET)
+        connector = self._get_snapshot_connector()
 
         if dry_run:
             proposals = get_curated_dao_proposals(
@@ -880,11 +919,8 @@ class ActiveContractHunter:
 
         sent = 0
         try:
-            dispatcher = WebhookAlertDispatcher(
-                webhook_url=self.webhook_url,
-                public_api_url=self.public_api_url,
-                client=self.http_client,
-            )
+            dispatcher = self._get_webhook_dispatcher()
+            reports: List[GovernanceAuditReport] = []
             for item in high_risk_items:
                 resp = item.get("response")
                 if not isinstance(resp, FinalAgentResponse):
@@ -910,14 +946,18 @@ class ActiveContractHunter:
                         tx_value_wei=0,
                         chain_id=ChainId.BASE_MAINNET,
                     )
-                report = GovernanceAuditReport(
-                    proposal=proposal,
-                    rule_id=str(item.get("rule_id") or resp.rule_id),
-                    agent_response=resp,
-                    alert_level="CRITICAL",
+                reports.append(
+                    GovernanceAuditReport(
+                        proposal=proposal,
+                        rule_id=str(item.get("rule_id") or resp.rule_id),
+                        agent_response=resp,
+                        alert_level="CRITICAL",
+                    )
                 )
-                if await dispatcher.dispatch_alert(report):
-                    sent += 1
+            if reports:
+                sent = await dispatcher.dispatch_batch(
+                    reports, min_alert_level="CRITICAL"
+                )
         except Exception as exc:
             logger.warning(f"Failed to dispatch high-risk webhook alert: {exc}")
         return sent

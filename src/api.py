@@ -8,6 +8,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import hmac
 import html
+import inspect
 import json
 import logging
 import os
@@ -1371,17 +1372,29 @@ async def _build_contract_report_context(
     storage_inst: Optional[AgentStorage] = getattr(app_instance.state, "storage", None)
 
     latest_row: Optional[Dict[str, Any]] = None
-    if storage_inst is not None and hasattr(storage_inst, "get_recent_feed_evaluations"):
-        rows = await storage_inst.get_recent_feed_evaluations(limit=50)
-        target_lower = checksum_addr.lower()
-        for row in rows:
-            row_chain = row.get("chain_id")
-            if row_chain is None or int(row_chain) != chain_id:
-                continue
-            row_addr = _extract_target_address_from_row(row)
-            if row_addr and row_addr.lower() == target_lower:
-                latest_row = row
-                break
+    if storage_inst is not None:
+        used_indexed_lookup = False
+        latest_lookup = getattr(storage_inst, "get_latest_evaluation_for_address", None)
+        if inspect.iscoroutinefunction(latest_lookup):
+            try:
+                candidate = await latest_lookup(chain_id, checksum_addr)
+                if candidate is None or isinstance(candidate, dict):
+                    latest_row = candidate
+                    used_indexed_lookup = True
+            except Exception:
+                used_indexed_lookup = False
+
+        if not used_indexed_lookup and hasattr(storage_inst, "get_recent_feed_evaluations"):
+            rows = await storage_inst.get_recent_feed_evaluations(limit=50)
+            target_lower = checksum_addr.lower()
+            for row in rows:
+                row_chain = row.get("chain_id")
+                if row_chain is None or int(row_chain) != chain_id:
+                    continue
+                row_addr = _extract_target_address_from_row(row)
+                if row_addr and row_addr.lower() == target_lower:
+                    latest_row = row
+                    break
 
     cache_key = f"{chain_id}:{checksum_addr}"
     code_bytes = ChainInspector._bytecode_cache.get(cache_key)
@@ -2144,6 +2157,19 @@ def create_app(
         if hasattr(app_instance.state, "worker_pool") and app_instance.state.worker_pool:
             await app_instance.state.worker_pool.shutdown()
 
+        try:
+            await ChainInspector.close_all_clients()
+        except Exception as exc:
+            logger.warning(f"Error closing ChainInspector clients: {exc}")
+
+        try:
+            facilitator_inst = getattr(app_instance.state, "facilitator", None)
+            aclose_fn = getattr(facilitator_inst, "aclose", None) if facilitator_inst is not None else None
+            if inspect.iscoroutinefunction(aclose_fn):
+                await aclose_fn()
+        except Exception as exc:
+            logger.warning(f"Error closing x402 facilitator: {exc}")
+
     effective_contact_email = (
         contact_email
         if contact_email is not None
@@ -2831,13 +2857,13 @@ def create_app(
                 args["x402_payment_header"] = http_payment_hdr
 
         if isinstance(body, list):
-            responses = []
             for item in body:
                 _inject_http_payment(item)
                 _log_mcp_telemetry(item)
-                resp = await mcp.handle_jsonrpc(item)
-                if resp is not None:
-                    responses.append(resp)
+            raw_responses = await asyncio.gather(
+                *(mcp.handle_jsonrpc(item) for item in body)
+            )
+            responses = [resp for resp in raw_responses if resp is not None]
             return JSONResponse(status_code=status.HTTP_200_OK, content=responses)
 
         _inject_http_payment(body)

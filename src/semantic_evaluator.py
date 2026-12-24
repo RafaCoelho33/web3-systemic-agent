@@ -285,48 +285,203 @@ def estimate_llm_cost_usd(
     return round(cost, 8)
 
 
-def prepare_bounded_context(
-    metadata: Dict[str, Any], max_chars: Optional[int] = None
-) -> tuple[Dict[str, Any], bool]:
+_TRUNCATION_MARKER = "...[TRUNCATED]"
+_PROTECTED_STRUCTURE_KEYS = frozenset({
+    "calldata_analysis",
+    "target_address",
+    "is_contract",
+    "native_balance_wei",
+    "native_balance_eth",
+    "rpc_url_index",
+    "tx_value_wei",
+    "selector",
+    "signature",
+})
+
+
+def _json_len(value: Any) -> int:
+    return len(json.dumps(value, sort_keys=True, default=str))
+
+
+def _trim_value_single_pass(
+    value: Any, excess: int, marker: str = _TRUNCATION_MARKER
+) -> tuple[Any, int]:
     """
-    Inspects context metadata serialized JSON length.
-    If exceeding max_chars limit, returns a shallow-copied dictionary with truncated large fields
-    and marked with '...[TRUNCATED]'. Never mutates the caller's input metadata.
+    Trims `value` in a single pass to shed up to `excess` characters of serialized JSON
+    length while keeping dict and list structures valid. Returns (trimmed_value, chars_saved).
+    """
+    if excess <= 0:
+        return value, 0
+
+    if isinstance(value, str):
+        orig_json_len = _json_len(value)
+        target_json_len = max(len(marker) + 2, orig_json_len - excess)
+        if target_json_len >= orig_json_len:
+            return value, 0
+        raw_len = len(value)
+        ratio = raw_len / max(1, orig_json_len - 2)
+        keep = max(0, min(raw_len, int((target_json_len - len(marker) - 2) * ratio)))
+        new_val = value[:keep] + marker
+        new_json_len = _json_len(new_val)
+        return new_val, max(0, orig_json_len - new_json_len)
+
+    if isinstance(value, dict):
+        if not value:
+            return {}, 0
+        copied = dict(value)
+        item_sizes = {k: _json_len(v) for k, v in copied.items()}
+        sorted_keys = sorted(copied.keys(), key=lambda k: item_sizes[k], reverse=True)
+        remaining = excess
+        saved_total = 0
+
+        for k in sorted_keys:
+            if remaining <= 0:
+                break
+            v = copied[k]
+            v_size = item_sizes[k]
+            if k in _PROTECTED_STRUCTURE_KEYS and not isinstance(v, (dict, list, tuple)) and v_size <= 128:
+                continue
+            if isinstance(v, (str, dict, list, tuple)):
+                trimmed_v, saved = _trim_value_single_pass(v, remaining, marker)
+                if saved > 0:
+                    copied[k] = trimmed_v
+                    remaining -= saved
+                    saved_total += saved
+            elif v_size > len(marker) + 12:
+                trimmed_v, saved = _trim_value_single_pass(str(v), remaining, marker)
+                if saved > 0:
+                    copied[k] = trimmed_v
+                    remaining -= saved
+                    saved_total += saved
+
+        # Fallback for dicts with many small keys that individually cannot shrink below marker size
+        if remaining > 0 and len(copied) > 1:
+            prune_keys = [
+                k for k in sorted_keys if k in copied and k not in _PROTECTED_STRUCTURE_KEYS
+            ]
+            for k in prune_keys:
+                if remaining <= 0 or len(copied) <= 1:
+                    break
+                entry_overhead = _json_len(k) + item_sizes[k] + 4
+                copied.pop(k, None)
+                remaining -= entry_overhead
+                saved_total += entry_overhead
+
+        return copied, saved_total
+
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return list(value), 0
+        copied_list = list(value)
+        item_sizes = [_json_len(item) for item in copied_list]
+        indices = sorted(range(len(copied_list)), key=lambda idx: item_sizes[idx], reverse=True)
+        remaining = excess
+        saved_total = 0
+
+        for idx in indices:
+            if remaining <= 0:
+                break
+            item = copied_list[idx]
+            if isinstance(item, (str, dict, list, tuple)):
+                trimmed_item, saved = _trim_value_single_pass(item, remaining, marker)
+                if saved > 0:
+                    copied_list[idx] = trimmed_item
+                    remaining -= saved
+                    saved_total += saved
+            elif item_sizes[idx] > len(marker) + 12:
+                trimmed_item, saved = _trim_value_single_pass(str(item), remaining, marker)
+                if saved > 0:
+                    copied_list[idx] = trimmed_item
+                    remaining -= saved
+                    saved_total += saved
+
+        if remaining > 0 and len(copied_list) > 1:
+            avg_item = max(3, sum(item_sizes) // len(copied_list))
+            drop_count = min(len(copied_list) - 1, (remaining // avg_item) + 1)
+            if drop_count > 0:
+                dropped_len = sum(item_sizes[-drop_count:])
+                copied_list = copied_list[:-drop_count] + [marker]
+                saved_total += max(0, dropped_len - _json_len(marker))
+
+        return copied_list, saved_total
+
+    return value, 0
+
+
+def prepare_bounded_context(
+    metadata: Dict[str, Any],
+    max_chars: Optional[int] = None,
+    condition: Optional[SemanticCondition] = None,
+    observed_onchain: Optional[Dict[str, Any]] = None,
+) -> Union[
+    tuple[Dict[str, Any], bool],
+    tuple[Dict[str, Any], Optional[SemanticCondition], Optional[Dict[str, Any]], bool],
+]:
+    """
+    Inspects serialized JSON length against max_chars.
+    - Legacy 2-arg mode (condition is None and observed_onchain is None):
+      returns (bounded_metadata, was_truncated).
+    - Extended mode (condition or observed_onchain provided):
+      also bounds condition.policy_prompt and observed_onchain while keeping structures valid,
+      returning (bounded_metadata, bounded_condition, bounded_observed, was_truncated).
+    Never mutates caller inputs. Uses single-pass length calculation and trimming.
     """
     limit = get_llm_max_input_chars(max_chars)
-    serialized = json.dumps(metadata, sort_keys=True, default=str)
-    if len(serialized) <= limit:
-        return (dict(metadata), False)
 
-    truncated = dict(metadata)
-    marker = "...[TRUNCATED]"
+    if condition is None and observed_onchain is None:
+        total_len = _json_len(metadata)
+        if total_len <= limit:
+            return (dict(metadata), False)
+        bounded_meta, _ = _trim_value_single_pass(metadata, total_len - limit)
+        return (bounded_meta, True)
 
-    # First attempt: truncate string values
-    str_keys = [k for k, v in truncated.items() if isinstance(v, str)]
-    if str_keys:
-        str_keys.sort(key=lambda k: len(truncated[k]), reverse=True)
-        for k in str_keys:
-            curr_len = len(json.dumps(truncated, sort_keys=True, default=str))
-            if curr_len <= limit:
-                break
-            excess = curr_len - limit
-            val = truncated[k]
-            keep_len = max(0, len(val) - excess - len(marker) - 10)
-            truncated[k] = val[:keep_len] + marker
+    envelope: Dict[str, Any] = {"context_metadata": metadata}
+    if condition is not None:
+        envelope["policy_prompt"] = condition.policy_prompt
+    if observed_onchain is not None:
+        envelope["observed_onchain"] = observed_onchain
 
-    # Fallback if still exceeding (e.g. non-string fields or many fields)
-    curr_len = len(json.dumps(truncated, sort_keys=True, default=str))
-    if curr_len > limit:
-        for k in sorted(truncated.keys(), key=lambda x: len(str(truncated[x])), reverse=True):
-            curr_len = len(json.dumps(truncated, sort_keys=True, default=str))
-            if curr_len <= limit:
-                break
-            val_str = str(truncated[k])
-            excess = curr_len - limit
-            keep_len = max(0, len(val_str) - excess - len(marker) - 10)
-            truncated[k] = val_str[:keep_len] + marker
+    total_len = _json_len(envelope)
+    if total_len <= limit:
+        return (
+            dict(metadata),
+            condition,
+            dict(observed_onchain) if observed_onchain is not None else None,
+            False,
+        )
 
-    return (truncated, True)
+    remaining = total_len - limit
+    bounded_meta = dict(metadata)
+    bounded_condition = condition
+    bounded_observed = dict(observed_onchain) if observed_onchain is not None else None
+
+    parts: list[tuple[str, int]] = [("context_metadata", _json_len(metadata))]
+    if observed_onchain is not None:
+        parts.append(("observed_onchain", _json_len(observed_onchain)))
+    if condition is not None:
+        parts.append(("policy_prompt", _json_len(condition.policy_prompt)))
+
+    # Trim largest components first in a single pass
+    parts.sort(key=lambda item: item[1], reverse=True)
+    for part_name, _ in parts:
+        if remaining <= 0:
+            break
+        if part_name == "context_metadata":
+            bounded_meta, saved = _trim_value_single_pass(bounded_meta, remaining)
+            remaining -= saved
+        elif part_name == "observed_onchain" and bounded_observed is not None:
+            bounded_observed, saved = _trim_value_single_pass(bounded_observed, remaining)
+            remaining -= saved
+        elif part_name == "policy_prompt" and bounded_condition is not None:
+            trimmed_prompt, saved = _trim_value_single_pass(
+                bounded_condition.policy_prompt, remaining
+            )
+            bounded_condition = bounded_condition.model_copy(
+                update={"policy_prompt": trimmed_prompt}
+            )
+            remaining -= saved
+
+    return (bounded_meta, bounded_condition, bounded_observed, True)
 
 
 class MockSemanticEvaluator:
@@ -361,8 +516,14 @@ class MockSemanticEvaluator:
     ) -> SemanticAuditResult:
         start_time = time.perf_counter()
         ctx = metadata if metadata is not None else (context or {})
-        bounded_ctx, was_truncated = prepare_bounded_context(ctx, self.max_input_chars)
-        cache_key = _make_semantic_cache_key(condition, observed_onchain, bounded_ctx)
+        bounded_ctx, bounded_condition, bounded_observed, was_truncated = prepare_bounded_context(
+            ctx,
+            self.max_input_chars,
+            condition=condition,
+            observed_onchain=observed_onchain,
+        )
+        assert bounded_condition is not None and bounded_observed is not None
+        cache_key = _make_semantic_cache_key(bounded_condition, bounded_observed, bounded_ctx)
 
         if cache_key in self._cache:
             self.cache_hits += 1
@@ -376,7 +537,9 @@ class MockSemanticEvaluator:
                 }
             )
 
-        calldata_info = observed_onchain.get("calldata_analysis", {})
+        calldata_info = bounded_observed.get("calldata_analysis", {})
+        if not isinstance(calldata_info, dict):
+            calldata_info = {}
         signature = calldata_info.get("signature", "")
         proposal_text = str(bounded_ctx.get("proposal_description", "")).lower()
 
@@ -400,7 +563,7 @@ class MockSemanticEvaluator:
             flagged.append("Context metadata truncated due to LLM_MAX_INPUT_CHARS limit")
 
         score = min(score, 10.0)
-        conditions_met = score >= condition.risk_threshold
+        conditions_met = score >= bounded_condition.risk_threshold
 
         action = "REJECT" if score >= 8.0 else ("MANUAL_REVIEW" if conditions_met else "APPROVE")
         latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
@@ -410,8 +573,8 @@ class MockSemanticEvaluator:
             risk_score=score,
             flagged_issues=flagged,
             summary=(
-                f"Evaluated policy '{condition.policy_prompt}'. "
-                f"Detected function '{signature}' on contract {observed_onchain.get('target_address')}."
+                f"Evaluated policy '{bounded_condition.policy_prompt}'. "
+                f"Detected function '{signature}' on contract {bounded_observed.get('target_address')}."
             ),
             recommended_action=action,
             cached=False,
@@ -487,8 +650,14 @@ class OpenAISemanticEvaluator:
     ) -> SemanticAuditResult:
         start_time = time.perf_counter()
         ctx = metadata if metadata is not None else (context or {})
-        bounded_ctx, was_truncated = prepare_bounded_context(ctx, self.max_input_chars)
-        cache_key = _make_semantic_cache_key(condition, observed_onchain, bounded_ctx)
+        bounded_ctx, bounded_condition, bounded_observed, was_truncated = prepare_bounded_context(
+            ctx,
+            self.max_input_chars,
+            condition=condition,
+            observed_onchain=observed_onchain,
+        )
+        assert bounded_condition is not None and bounded_observed is not None
+        cache_key = _make_semantic_cache_key(bounded_condition, bounded_observed, bounded_ctx)
 
         if cache_key in self._cache:
             self.cache_hits += 1
@@ -503,9 +672,9 @@ class OpenAISemanticEvaluator:
             )
 
         user_prompt_data = {
-            "policy_prompt": condition.policy_prompt,
-            "risk_threshold": condition.risk_threshold,
-            "observed_onchain": observed_onchain,
+            "policy_prompt": bounded_condition.policy_prompt,
+            "risk_threshold": bounded_condition.risk_threshold,
+            "observed_onchain": bounded_observed,
             "context_metadata": bounded_ctx,
         }
         user_prompt = (
@@ -582,7 +751,7 @@ class OpenAISemanticEvaluator:
             if self.fallback_to_mock:
                 logger.warning("Failing over to MockSemanticEvaluator due to OpenAI API exception.")
                 mock_evaluator = MockSemanticEvaluator(max_input_chars=self.max_input_chars)
-                mock_result = await mock_evaluator.evaluate(condition, observed_onchain, bounded_ctx)
+                mock_result = await mock_evaluator.evaluate(bounded_condition, bounded_observed, bounded_ctx)
                 new_flagged = list(mock_result.flagged_issues)
                 new_flagged.append(f"LLM provider failure (OpenAI): {exc}")
                 if was_truncated and not any(
@@ -715,8 +884,14 @@ class GeminiSemanticEvaluator:
     ) -> SemanticAuditResult:
         start_time = time.perf_counter()
         ctx = metadata if metadata is not None else (context or {})
-        bounded_ctx, was_truncated = prepare_bounded_context(ctx, self.max_input_chars)
-        cache_key = _make_semantic_cache_key(condition, observed_onchain, bounded_ctx)
+        bounded_ctx, bounded_condition, bounded_observed, was_truncated = prepare_bounded_context(
+            ctx,
+            self.max_input_chars,
+            condition=condition,
+            observed_onchain=observed_onchain,
+        )
+        assert bounded_condition is not None and bounded_observed is not None
+        cache_key = _make_semantic_cache_key(bounded_condition, bounded_observed, bounded_ctx)
 
         if cache_key in self._cache:
             self.cache_hits += 1
@@ -731,9 +906,9 @@ class GeminiSemanticEvaluator:
             )
 
         user_prompt_data = {
-            "policy_prompt": condition.policy_prompt,
-            "risk_threshold": condition.risk_threshold,
-            "observed_onchain": observed_onchain,
+            "policy_prompt": bounded_condition.policy_prompt,
+            "risk_threshold": bounded_condition.risk_threshold,
+            "observed_onchain": bounded_observed,
             "context_metadata": bounded_ctx,
         }
         prompt = (
@@ -882,7 +1057,7 @@ class GeminiSemanticEvaluator:
             if self.fallback_to_mock:
                 logger.warning("Failing over to MockSemanticEvaluator due to Gemini API exception.")
                 mock_evaluator = MockSemanticEvaluator(max_input_chars=self.max_input_chars)
-                mock_result = await mock_evaluator.evaluate(condition, observed_onchain, bounded_ctx)
+                mock_result = await mock_evaluator.evaluate(bounded_condition, bounded_observed, bounded_ctx)
                 new_flagged = list(mock_result.flagged_issues)
                 new_flagged.append(f"LLM provider failure (Gemini): {exc}")
                 if was_truncated and not any(

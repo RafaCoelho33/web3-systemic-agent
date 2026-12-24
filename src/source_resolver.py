@@ -133,7 +133,8 @@ def _extract_address_from_word(raw_bytes_or_hex: Union[bytes, str]) -> Optional[
 def _sol_sort_key(item: Tuple[str, str]) -> Tuple[int, str]:
     """Sort key prioritizing primary contract code over libraries, interfaces, and mocks."""
     path, _ = item
-    lower = path.lower()
+    lower = path.lower().replace("\\", "/")
+    basename = os.path.basename(path)
     is_aux = (
         "/interfaces/" in lower
         or "/libraries/" in lower
@@ -142,7 +143,7 @@ def _sol_sort_key(item: Tuple[str, str]) -> Tuple[int, str]:
         or "/node_modules/" in lower
         or "/mock/" in lower
         or "/mocks/" in lower
-        or os.path.basename(lower).startswith("i")
+        or bool(re.match(r"^I[A-Z]", basename))
         or "interface" in lower
         or "library" in lower
     )
@@ -156,6 +157,7 @@ def _format_and_truncate_sol_files(
     formatted_parts: List[str] = []
     total_chars = 0
     truncated = False
+    trunc_banner = "// ... [TRUNCATED]"
 
     for path, content in sol_files:
         header = f"// File: {path}\n"
@@ -163,10 +165,12 @@ def _format_and_truncate_sol_files(
         block = f"{header}{body}\n\n"
 
         if total_chars + len(block) > max_chars:
-            remaining = max_chars - total_chars - len(header) - 30
+            remaining = max_chars - total_chars - len(header) - len(trunc_banner) - 5
             if remaining > 50:
-                truncated_body = body[:remaining] + "\n// ... [TRUNCATED]"
+                truncated_body = body[:remaining] + f"\n{trunc_banner}"
                 formatted_parts.append(f"{header}{truncated_body}\n\n")
+            else:
+                formatted_parts.append(trunc_banner)
             truncated = True
             break
         else:
@@ -175,8 +179,12 @@ def _format_and_truncate_sol_files(
 
     combined = "".join(formatted_parts).strip()
     if len(combined) > max_chars:
-        combined = combined[:max_chars]
         truncated = True
+        if max_chars >= len(trunc_banner):
+            prefix = combined[: max_chars - len(trunc_banner) - 1].rstrip()
+            combined = f"{prefix}\n{trunc_banner}" if prefix else trunc_banner
+        else:
+            combined = combined[:max_chars]
 
     return combined, truncated
 
@@ -276,13 +284,18 @@ class ContractSourceResolver:
         timeout: float = 8.0,
         source_cache_ttl_seconds: float = 3600.0,
         source_cache_max_entries: int = 512,
+        negative_cache_ttl: float = 300.0,
     ):
         self.rpc_url = rpc_url
         self.http_client = http_client
         self.timeout = timeout
         self.source_cache_ttl_seconds = source_cache_ttl_seconds
         self.source_cache_max_entries = source_cache_max_entries
+        self.negative_cache_ttl = negative_cache_ttl
         self._source_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._negative_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._owned_http_client: Optional[httpx.AsyncClient] = None
+        self._owned_http_client_loop: Optional[asyncio.AbstractEventLoop] = None
 
     @staticmethod
     def _copy_source_result(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -299,6 +312,7 @@ class ContractSourceResolver:
             and self.source_cache_ttl_seconds > 0
             and self.source_cache_max_entries > 0
         ):
+            self._negative_cache.pop(cache_key, None)
             while (
                 len(self._source_cache) >= self.source_cache_max_entries
                 and cache_key not in self._source_cache
@@ -310,16 +324,77 @@ class ContractSourceResolver:
                 self._copy_source_result(result),
             )
 
+    def _store_negative_cache(self, cache_key: str, result: Dict[str, Any]) -> None:
+        """Cache a non-transient unverified source result using bounded FIFO eviction."""
+        if (
+            result.get("verified") is False
+            and self.negative_cache_ttl > 0
+            and self.source_cache_max_entries > 0
+        ):
+            while (
+                len(self._negative_cache) >= self.source_cache_max_entries
+                and cache_key not in self._negative_cache
+            ):
+                oldest_key = next(iter(self._negative_cache))
+                self._negative_cache.pop(oldest_key, None)
+            self._negative_cache[cache_key] = (
+                time.monotonic(),
+                self._copy_source_result(result),
+            )
+
+    async def _get_http_client(self) -> httpx.AsyncClient:
+        """Returns injected http_client or lazily creates a loop-safe reusable AsyncClient."""
+        if self.http_client is not None:
+            return self.http_client
+
+        current_loop = asyncio.get_running_loop()
+        if self._owned_http_client is not None:
+            is_closed = getattr(self._owned_http_client, "is_closed", False) is True
+            same_loop = self._owned_http_client_loop is current_loop
+            if not is_closed and same_loop:
+                return self._owned_http_client
+            old_client = self._owned_http_client
+            old_loop = self._owned_http_client_loop
+            self._owned_http_client = None
+            self._owned_http_client_loop = None
+            if old_loop is current_loop and not is_closed:
+                try:
+                    aclose_fn = getattr(old_client, "aclose", None)
+                    if callable(aclose_fn):
+                        res = aclose_fn()
+                        if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                            await res
+                except Exception as exc:
+                    logger.debug(f"Error closing stale HTTP client: {exc}")
+
+        self._owned_http_client = httpx.AsyncClient(timeout=self.timeout)
+        self._owned_http_client_loop = current_loop
+        return self._owned_http_client
+
+    async def aclose(self) -> None:
+        """Closes the lazily created internal httpx.AsyncClient if present."""
+        if self._owned_http_client is not None:
+            client = self._owned_http_client
+            loop = self._owned_http_client_loop
+            self._owned_http_client = None
+            self._owned_http_client_loop = None
+            if loop is None or not loop.is_closed():
+                try:
+                    aclose_fn = getattr(client, "aclose", None)
+                    if callable(aclose_fn):
+                        res = aclose_fn()
+                        if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                            await res
+                except Exception as exc:
+                    logger.debug(f"Error closing ContractSourceResolver HTTP client: {exc}")
+
     async def _get_request(
         self, url: str, params: Optional[Dict[str, Any]] = None
     ) -> Optional[httpx.Response]:
-        """Internal helper for performing async HTTP GET requests with fallback client management."""
+        """Internal helper for performing async HTTP GET requests with reusable client management."""
         try:
-            if self.http_client is not None:
-                return await self.http_client.get(url, params=params, timeout=self.timeout)
-            else:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
-                    return await client.get(url, params=params)
+            client = await self._get_http_client()
+            return await client.get(url, params=params, timeout=self.timeout)
         except Exception as exc:
             logger.debug(f"HTTP GET request to {url} failed: {exc}")
             return None
@@ -505,12 +580,28 @@ class ContractSourceResolver:
                 return self._copy_source_result(cached_result)
             self._source_cache.pop(cache_key, None)
 
+        neg_entry = self._negative_cache.get(cache_key)
+        if neg_entry is not None:
+            neg_ts, neg_result = neg_entry
+            if (
+                self.negative_cache_ttl > 0
+                and (time.monotonic() - neg_ts) < self.negative_cache_ttl
+            ):
+                logger.debug("Negative source cache hit for %s", cache_key)
+                return self._copy_source_result(neg_result)
+            self._negative_cache.pop(cache_key, None)
+
+        sourcify_transient = False
+        etherscan_transient = False
+
         # ---------------------------------------------------------
         # Step 1: Sourcify API (Free, zero API key required)
         # ---------------------------------------------------------
         sourcify_url = f"https://sourcify.dev/server/files/any/{chain_id}/{checksum_addr}"
         resp = await self._get_request(sourcify_url)
-        if resp is not None and resp.status_code == 200:
+        if resp is None:
+            sourcify_transient = True
+        elif resp.status_code == 200:
             try:
                 data = resp.json()
                 raw_files = data.get("files") if isinstance(data, dict) else (data if isinstance(data, list) else None)
@@ -552,7 +643,10 @@ class ContractSourceResolver:
                     self._store_source_cache(cache_key, result)
                     return result
             except Exception as exc:
+                sourcify_transient = True
                 logger.debug(f"Failed to parse Sourcify response for {checksum_addr}: {exc}")
+        elif resp.status_code != 404:
+            sourcify_transient = True
 
         # ---------------------------------------------------------
         # Step 2: Etherscan v2 API Fallback
@@ -575,11 +669,17 @@ class ContractSourceResolver:
             eth_resp = await self._get_request(
                 "https://api.etherscan.io/v2/api", params=etherscan_params
             )
-            if eth_resp is not None and eth_resp.status_code == 200:
+            if eth_resp is None:
+                etherscan_transient = True
+            elif eth_resp.status_code == 200:
                 try:
                     eth_data = eth_resp.json()
-                    if eth_data.get("status") == "1" and eth_data.get("result"):
-                        results = eth_data.get("result")
+                    eth_status = str(eth_data.get("status", ""))
+                    eth_msg = str(eth_data.get("message", "")).lower()
+                    eth_res_raw = eth_data.get("result")
+
+                    if eth_status == "1" and eth_res_raw:
+                        results = eth_res_raw
                         if isinstance(results, list) and len(results) > 0:
                             first_res = results[0]
                             raw_source = first_res.get("SourceCode", "").strip()
@@ -643,13 +743,11 @@ class ContractSourceResolver:
                                     if c_name not in contract_names:
                                         contract_names.append(c_name)
 
+                                banner = "\n// ... [TRUNCATED]"
                                 truncated = False
                                 if len(raw_source) > MAX_SOURCE_CHARS:
-                                    combined_source = (
-                                        raw_source[:MAX_SOURCE_CHARS] + "\n// ... [TRUNCATED]"
-                                    )
-                                    if len(combined_source) > MAX_SOURCE_CHARS:
-                                        combined_source = combined_source[:MAX_SOURCE_CHARS]
+                                    keep_len = max(0, MAX_SOURCE_CHARS - len(banner))
+                                    combined_source = raw_source[:keep_len] + banner
                                     truncated = True
                                 else:
                                     combined_source = raw_source
@@ -666,13 +764,26 @@ class ContractSourceResolver:
                                 }
                                 self._store_source_cache(cache_key, result)
                                 return result
+                    else:
+                        res_str = str(eth_res_raw or "").lower()
+                        if (
+                            "rate limit" in res_str
+                            or "max calls" in res_str
+                            or "timeout" in res_str
+                            or "busy" in res_str
+                            or (eth_status == "0" and "notok" in eth_msg and "not verified" not in res_str)
+                        ):
+                            etherscan_transient = True
                 except Exception as exc:
+                    etherscan_transient = True
                     logger.debug(f"Failed to parse Etherscan response for {checksum_addr}: {exc}")
+            elif eth_resp.status_code != 404:
+                etherscan_transient = True
 
         # ---------------------------------------------------------
         # Step 3: Unverified Fallback
         # ---------------------------------------------------------
-        return {
+        unverified_result = {
             "verified": False,
             "provider": None,
             "address": checksum_addr,
@@ -681,6 +792,10 @@ class ContractSourceResolver:
             "source_code": "",
             "truncated": False,
         }
+        is_transient = sourcify_transient or (bool(api_key) and etherscan_transient)
+        if not is_transient:
+            self._store_negative_cache(cache_key, unverified_result)
+        return unverified_result
 
     async def resolve_full_audit_context(
         self,

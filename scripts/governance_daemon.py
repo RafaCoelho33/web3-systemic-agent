@@ -487,29 +487,39 @@ async def run_governance_daemon(
             if dry_run:
                 discovered_proposals = get_mock_daemon_proposals(target_spaces, limit=limit)
             else:
-                for space in target_spaces:
-                    try:
-                        props = await active_connector.fetch_proposals(
-                            spaces=[space],
-                            limit=max(limit * 2, 5),
-                            state="all",
-                            use_curated_fallback=True,
-                        )
-                        # Prefer active proposals, fallback to most recent if none active
-                        active_props = [p for p in props if p.state.lower() == "active"]
-                        selected = active_props[:limit] if active_props else props[:limit]
+                space_sem = asyncio.Semaphore(4)
 
-                        # Apply heuristic on-chain hint extraction
-                        for p in selected:
-                            hints = extract_onchain_hints(p.body)
-                            if hints.get("target_address"):
-                                p.target_address = hints["target_address"]
-                            if hints.get("calldata") and hints["calldata"] != "0x":
-                                p.calldata = hints["calldata"]
+                async def _fetch_space_proposals(space: str) -> List[GovernanceProposal]:
+                    async with space_sem:
+                        try:
+                            props = await active_connector.fetch_proposals(
+                                spaces=[space],
+                                limit=max(limit * 2, 5),
+                                state="all",
+                                use_curated_fallback=True,
+                            )
+                            # Prefer active proposals, fallback to most recent if none active
+                            active_props = [p for p in props if p.state.lower() == "active"]
+                            selected = active_props[:limit] if active_props else props[:limit]
 
-                        discovered_proposals.extend(selected)
-                    except Exception as exc:
-                        logger.warning(f"Error fetching Snapshot proposals for space '{space}': {exc}")
+                            # Apply heuristic on-chain hint extraction
+                            for p in selected:
+                                hints = extract_onchain_hints(p.body)
+                                if hints.get("target_address"):
+                                    p.target_address = hints["target_address"]
+                                if hints.get("calldata") and hints["calldata"] != "0x":
+                                    p.calldata = hints["calldata"]
+
+                            return selected
+                        except Exception as exc:
+                            logger.warning(f"Error fetching Snapshot proposals for space '{space}': {exc}")
+                            return []
+
+                space_batches = await asyncio.gather(
+                    *(_fetch_space_proposals(space) for space in target_spaces)
+                )
+                for batch in space_batches:
+                    discovered_proposals.extend(batch)
 
             # 2. Filter out already processed proposals
             new_proposals: List[GovernanceProposal] = []

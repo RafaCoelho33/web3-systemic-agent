@@ -35,6 +35,7 @@ import logging
 import os
 import secrets
 import sys
+import threading
 import time
 from typing import Dict, Any, Optional, Union
 import httpx
@@ -1041,39 +1042,48 @@ class MockX402Facilitator:
         )
 
 
-def _build_sdk_facilitator_client(facilitator_url: str, auth_provider: Any = None) -> Any:
+def _build_sdk_facilitator_client(
+    facilitator_url: str,
+    auth_provider: Any = None,
+    timeout: Optional[float] = None,
+) -> Any:
     """
     Constructs an HTTPFacilitatorClientSync using HTTPFacilitatorConfig (dataclass)
     when available, falling back to a dict config with create_headers, and guarantees
     _auth_provider is never silently dropped across x402 SDK versions.
     """
-    if auth_provider is not None:
-        fac_cfg: Any = None
-        if HTTPFacilitatorConfig is not None and HTTPFacilitatorConfig is not dict:
-            try:
-                candidate = HTTPFacilitatorConfig(url=facilitator_url, auth_provider=auth_provider)
-                if not isinstance(candidate, dict):
-                    fac_cfg = candidate
-            except TypeError:
-                fac_cfg = None
+    fac_cfg: Any = None
+    if HTTPFacilitatorConfig is not None and HTTPFacilitatorConfig is not dict:
+        kwargs: Dict[str, Any] = {"url": facilitator_url}
+        if auth_provider is not None:
+            kwargs["auth_provider"] = auth_provider
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        try:
+            candidate = HTTPFacilitatorConfig(**kwargs)
+            if not isinstance(candidate, dict):
+                fac_cfg = candidate
+        except TypeError:
+            if "timeout" in kwargs:
+                kwargs_no_timeout = {k: v for k, v in kwargs.items() if k != "timeout"}
+                try:
+                    candidate = HTTPFacilitatorConfig(**kwargs_no_timeout)
+                    if not isinstance(candidate, dict):
+                        fac_cfg = candidate
+                except TypeError:
+                    fac_cfg = None
 
-        if fac_cfg is None:
+    if fac_cfg is None:
+        if auth_provider is not None:
             create_headers = getattr(auth_provider, "get_auth_headers_dict", None) or auth_provider.get_auth_headers
             fac_cfg = {"url": facilitator_url, "create_headers": create_headers}
-
-        fac = HTTPFacilitatorClientSync(fac_cfg)
-        if getattr(fac, "_auth_provider", None) is None:
-            fac._auth_provider = auth_provider
-        return fac
-
-    if HTTPFacilitatorConfig is not None and HTTPFacilitatorConfig is not dict:
-        try:
-            fac_cfg = HTTPFacilitatorConfig(url=facilitator_url)
-        except TypeError:
+        else:
             fac_cfg = {"url": facilitator_url}
-    else:
-        fac_cfg = {"url": facilitator_url}
-    return HTTPFacilitatorClientSync(fac_cfg)
+
+    fac = HTTPFacilitatorClientSync(fac_cfg)
+    if auth_provider is not None and getattr(fac, "_auth_provider", None) is None:
+        fac._auth_provider = auth_provider
+    return fac
 
 
 class HTTPX402Facilitator:
@@ -1087,10 +1097,109 @@ class HTTPX402Facilitator:
         facilitator_url: Optional[str] = None,
         timeout: float = 10.0,
         client: Optional[httpx.AsyncClient] = None,
+        sdk_cache_ttl: float = 300.0,
     ):
         self.facilitator_url = facilitator_url
         self.timeout = timeout
         self.client = client
+        self.sdk_cache_ttl = sdk_cache_ttl
+        self._sdk_lock = threading.Lock()
+        # Instance-scoped cache: (facilitator_url, network) -> (sync_client, resource_server, expires_at, auth_key)
+        self._sdk_cache: Dict[tuple[str, str], tuple[Any, Any, float, Any]] = {}
+
+    @staticmethod
+    def _auth_cache_key(auth_provider: Any) -> Any:
+        if auth_provider is None:
+            return None
+        api_key_id = getattr(auth_provider, "api_key_id", None)
+        api_key_secret = getattr(auth_provider, "api_key_secret", None)
+        if isinstance(api_key_id, str) and isinstance(api_key_secret, str):
+            secret_digest = hashlib.sha256(api_key_secret.encode("utf-8")).hexdigest()
+            return (api_key_id, secret_digest)
+        return id(auth_provider)
+
+    @staticmethod
+    def _close_sdk_client_quietly(fac: Any) -> None:
+        if fac is None:
+            return
+        close_fn = getattr(fac, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.debug("Error closing SDK facilitator client: %s", exc)
+
+    def _get_or_create_sdk_server(
+        self,
+        facilitator_url: str,
+        network: str,
+        auth_provider: Any = None,
+    ) -> tuple[Any, Any]:
+        cache_key = (facilitator_url.rstrip("/"), network)
+        auth_key = self._auth_cache_key(auth_provider)
+        now = time.monotonic()
+
+        with self._sdk_lock:
+            cached = self._sdk_cache.get(cache_key)
+            if cached is not None:
+                cached_fac, cached_srv, expires_at, cached_auth_key = cached
+                if now < expires_at and cached_auth_key == auth_key:
+                    return cached_fac, cached_srv
+                self._sdk_cache.pop(cache_key, None)
+                self._close_sdk_client_quietly(cached_fac)
+
+            fac = _build_sdk_facilitator_client(
+                facilitator_url,
+                auth_provider=auth_provider,
+                timeout=self.timeout,
+            )
+            try:
+                srv = x402ResourceServerSync(fac)
+                srv.register(network, ExactEvmServerScheme())
+                if hasattr(srv, "register_extension") and HAS_X402_SDK and HAS_X402_BAZAAR:
+                    try:
+                        srv.register_extension(bazaar_resource_server_extension)
+                    except Exception as ext_err:
+                        logger.debug("Could not register bazaar extension on srv: %s", ext_err)
+                srv.initialize()
+            except Exception:
+                self._close_sdk_client_quietly(fac)
+                raise
+
+            if self.sdk_cache_ttl > 0:
+                self._sdk_cache[cache_key] = (
+                    fac,
+                    srv,
+                    time.monotonic() + self.sdk_cache_ttl,
+                    auth_key,
+                )
+            return fac, srv
+
+    def _invalidate_sdk_cache_entry(
+        self,
+        facilitator_url: str,
+        network: str,
+        expected_srv: Any = None,
+    ) -> None:
+        cache_key = (facilitator_url.rstrip("/"), network)
+        evicted_fac = None
+        with self._sdk_lock:
+            cached = self._sdk_cache.get(cache_key)
+            if cached is not None:
+                cached_fac, cached_srv, _expires_at, _auth_key = cached
+                if expected_srv is None or cached_srv is expected_srv:
+                    self._sdk_cache.pop(cache_key, None)
+                    evicted_fac = cached_fac
+        if evicted_fac is not None:
+            self._close_sdk_client_quietly(evicted_fac)
+
+    async def aclose(self) -> None:
+        """Safely closes and clears all cached SDK facilitator clients."""
+        with self._sdk_lock:
+            entries = list(self._sdk_cache.values())
+            self._sdk_cache.clear()
+        for fac, _srv, _expires_at, _auth_key in entries:
+            self._close_sdk_client_quietly(fac)
 
     def _verify_eip3009_sync(
         self,
@@ -1104,16 +1213,14 @@ class HTTPX402Facilitator:
         amount_usdc: float,
         auth_provider: Any = None,
     ) -> VerificationResult:
+        fac = None
+        srv = None
         try:
-            fac = _build_sdk_facilitator_client(facilitator_url, auth_provider=auth_provider)
-            srv = x402ResourceServerSync(fac)
-            srv.register(network, ExactEvmServerScheme())
-            if hasattr(srv, "register_extension") and HAS_X402_SDK and HAS_X402_BAZAAR:
-                try:
-                    srv.register_extension(bazaar_resource_server_extension)
-                except Exception as ext_err:
-                    logger.debug("Could not register bazaar extension on srv: %s", ext_err)
-            srv.initialize()
+            fac, srv = self._get_or_create_sdk_server(
+                facilitator_url,
+                network,
+                auth_provider=auth_provider,
+            )
 
             v = srv.verify_payment(payload_obj, req)
             is_valid = getattr(v, "is_valid", False)
@@ -1149,6 +1256,8 @@ class HTTPX402Facilitator:
                     amount_usdc=amount_usdc,
                 )
         except Exception as exc:
+            if srv is not None:
+                self._invalidate_sdk_cache_entry(facilitator_url, network, expected_srv=srv)
             return VerificationResult(
                 valid=False,
                 reason=f"Facilitator verification connection error: {str(exc)}",
@@ -1157,6 +1266,9 @@ class HTTPX402Facilitator:
                 amount_atomic=amount_atomic,
                 amount_usdc=amount_usdc,
             )
+        finally:
+            if self.sdk_cache_ttl <= 0 and fac is not None:
+                self._close_sdk_client_quietly(fac)
 
     def _build_resource_and_extensions(
         self, payment_data: Dict[str, Any]
@@ -1195,16 +1307,14 @@ class HTTPX402Facilitator:
         auth_provider: Any = None,
         declared_extensions: Optional[Dict[str, Any]] = None,
     ) -> SettlementResult:
+        fac = None
+        srv = None
         try:
-            fac = _build_sdk_facilitator_client(facilitator_url, auth_provider=auth_provider)
-            srv = x402ResourceServerSync(fac)
-            srv.register(network, ExactEvmServerScheme())
-            if hasattr(srv, "register_extension") and HAS_X402_SDK and HAS_X402_BAZAAR:
-                try:
-                    srv.register_extension(bazaar_resource_server_extension)
-                except Exception as ext_err:
-                    logger.debug("Could not register bazaar extension on srv: %s", ext_err)
-            srv.initialize()
+            fac, srv = self._get_or_create_sdk_server(
+                facilitator_url,
+                network,
+                auth_provider=auth_provider,
+            )
 
             try:
                 s = srv.settle_payment(payload_obj, req, declared_extensions=declared_extensions)
@@ -1231,10 +1341,15 @@ class HTTPX402Facilitator:
                 tx_hash=tx_hash,
             )
         except Exception as exc:
+            if srv is not None:
+                self._invalidate_sdk_cache_entry(facilitator_url, network, expected_srv=srv)
             return SettlementResult(
                 settled=False,
                 error=f"Facilitator settlement error: {str(exc)}",
             )
+        finally:
+            if self.sdk_cache_ttl <= 0 and fac is not None:
+                self._close_sdk_client_quietly(fac)
 
     async def verify(
         self,

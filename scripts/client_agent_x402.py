@@ -302,7 +302,7 @@ async def run_x402_client_lifecycle(
         live_tx = None
         if fetch_live_tx:
             print("  [*] Fetching authentic recently-mined transaction from Base Sepolia...")
-            live_tx = fetch_live_contract_transaction()
+            live_tx = await asyncio.to_thread(fetch_live_contract_transaction)
             if live_tx:
                 print("  [+] Captured Live On-Chain Contract Transaction:")
                 print(f"      - Block Number     : {live_tx['block_number']}")

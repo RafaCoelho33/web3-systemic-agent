@@ -5,7 +5,8 @@ and aggregation metrics using aiosqlite with sensitive credential redaction.
 """
 
 import asyncio
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -192,6 +193,18 @@ class AgentStorage:
         self._initialized = False
         self._lock = asyncio.Lock()
 
+    @asynccontextmanager
+    async def _open_db(self):
+        """
+        Opens an aiosqlite connection and applies connection-scoped PRAGMAs
+        for file-backed databases to prevent SQLITE_BUSY and keep WAL performance.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            if self.db_path != ":memory:":
+                await db.execute("PRAGMA synchronous=NORMAL")
+                await db.execute("PRAGMA busy_timeout=5000")
+            yield db
+
     async def initialize(self) -> None:
         """
         Creates necessary parent directories and initializes SQLite tables and indices.
@@ -218,11 +231,9 @@ class AgentStorage:
                     parent_dir = os.path.dirname(os.path.abspath(self.db_path))
                     os.makedirs(parent_dir, exist_ok=True)
 
-                async with aiosqlite.connect(self.db_path) as db:
+                async with self._open_db() as db:
                     if self.db_path != ":memory:":
                         await db.execute("PRAGMA journal_mode=WAL")
-                        await db.execute("PRAGMA synchronous=NORMAL")
-                        await db.execute("PRAGMA busy_timeout=5000")
 
                     await db.execute(
                         """
@@ -256,6 +267,21 @@ class AgentStorage:
                     await db.execute(
                         "CREATE INDEX IF NOT EXISTS idx_evaluations_created_at ON evaluations(created_at)"
                     )
+                    await db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_evaluations_source ON evaluations(source)"
+                    )
+                    async with db.execute("PRAGMA table_info(evaluations)") as cursor:
+                        eval_cols = {row[1] for row in await cursor.fetchall()}
+                    if "status" in eval_cols:
+                        await db.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_evaluations_status ON evaluations(status)"
+                        )
+                    await db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_evaluations_chain_id ON evaluations(chain_id)"
+                    )
+                    await db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_evaluations_job_id ON evaluations(job_id)"
+                    )
 
                     await db.execute(
                         """
@@ -277,6 +303,12 @@ class AgentStorage:
                     )
                     await db.execute(
                         "CREATE INDEX IF NOT EXISTS idx_error_log_created_at ON error_log(created_at)"
+                    )
+                    await db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_error_log_rule_id ON error_log(rule_id)"
+                    )
+                    await db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_error_log_job_id ON error_log(job_id)"
                     )
 
                     await db.execute(
@@ -304,6 +336,9 @@ class AgentStorage:
                     )
                     await db.execute(
                         "CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at)"
+                    )
+                    await db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status)"
                     )
                     await db.commit()
 
@@ -372,7 +407,7 @@ class AgentStorage:
             request_json = json.dumps(req_dict, default=str)
             response_json = json.dumps(resp_dict, default=str)
 
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 cursor = await db.execute(
                     """
                     INSERT INTO evaluations (
@@ -450,7 +485,7 @@ class AgentStorage:
                 json.dumps(redact_secrets(context), default=str) if context is not None else None
             )
 
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 cursor = await db.execute(
                     """
                     INSERT INTO error_log (
@@ -490,7 +525,7 @@ class AgentStorage:
             if aiosqlite is None:
                 return []
 
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 db.row_factory = aiosqlite.Row
                 if rule_id:
                     cursor = await db.execute(
@@ -532,7 +567,7 @@ class AgentStorage:
                 return []
 
             safe_limit = max(1, int(limit))
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 db.row_factory = aiosqlite.Row
                 cursor = await db.execute(
                     """
@@ -567,7 +602,7 @@ class AgentStorage:
             if aiosqlite is None:
                 return []
 
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 db.row_factory = aiosqlite.Row
                 if stage:
                     cursor = await db.execute(
@@ -631,7 +666,7 @@ class AgentStorage:
                 or datetime.now(timezone.utc).isoformat()
             )
 
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 cursor = await db.execute(
                     """
                     INSERT INTO payments (
@@ -677,7 +712,7 @@ class AgentStorage:
             if aiosqlite is None:
                 return False
 
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 async with db.execute(
                     "SELECT 1 FROM payments WHERE payment_id = ? LIMIT 1",
                     (str(payment_id),),
@@ -704,7 +739,7 @@ class AgentStorage:
             if aiosqlite is None:
                 return []
 
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._open_db() as db:
                 db.row_factory = aiosqlite.Row
                 if payer_address:
                     cursor = await db.execute(
@@ -722,42 +757,339 @@ class AgentStorage:
             logger.warning(f"AgentStorage failed to get payments from {self.db_path}: {exc}")
             return []
 
-    async def get_summary_metrics(self, target_price_usd: float = 0.01) -> Dict[str, Any]:
+    @staticmethod
+    def _empty_summary_metrics(target_price_usd: float) -> Dict[str, Any]:
+        """Returns a zeroed summary metrics dictionary with all canonical keys."""
+        return {
+            "total_evaluations": 0,
+            "stage1_halted_count": 0,
+            "stage1_filter_rate_pct": 0.0,
+            "stage1_Filter_rate_pct": 0.0,  # deprecated alias for backwards compatibility
+            "llm_invoked_count": 0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "total_cost_usd": 0.0,
+            "avg_cost_per_eval_usd": 0.0,
+            "avg_cost_per_llm_call_usd": 0.0,
+            "max_cost_usd": 0.0,
+            "p95_cost_usd": 0.0,
+            "target_price_usd": float(target_price_usd),
+            "price_covers_max_cost": True,
+            "errors_by_stage": {},
+            "total_errors": 0,
+            "total_payments_settled": 0,
+            "total_revenue_usdc": 0.0,
+            "net_profit_usd": 0.0,
+        }
+
+    @staticmethod
+    def _extract_address_from_request_json(raw_req: Any) -> Optional[str]:
+        """Extracts target contract or wallet address from a stored request_json value."""
+        if not raw_req:
+            return None
+        if isinstance(raw_req, str):
+            try:
+                req_data = json.loads(raw_req)
+            except (ValueError, TypeError):
+                return None
+        elif isinstance(raw_req, dict):
+            req_data = raw_req
+        else:
+            return None
+
+        if not isinstance(req_data, dict):
+            return None
+
+        deterministic = req_data.get("deterministic")
+        if isinstance(deterministic, dict) and deterministic.get("target_address"):
+            return str(deterministic["target_address"])
+
+        ctx_meta = req_data.get("context_metadata")
+        if isinstance(ctx_meta, dict) and ctx_meta.get("contract_address"):
+            return str(ctx_meta["contract_address"])
+
+        for fallback_key in ("target_address", "contract_address", "token_address", "address"):
+            if req_data.get(fallback_key):
+                return str(req_data[fallback_key])
+        return None
+
+    async def reserve_payment(
+        self,
+        payment_id: str,
+        endpoint: str,
+        amount_usdc: float,
+        payer_address: str = "",
+        network: str = "",
+        tx_hash: str = "",
+    ) -> bool:
         """
-        Aggregates operational metrics across all historical evaluations, error logs, and payments.
+        Atomically reserves a payment_id as PENDING using INSERT OR IGNORE.
+        Returns True only if a new reservation row was inserted (rowcount > 0).
         """
+        if not payment_id:
+            return False
         try:
             if not is_valid_sqlite_path(self.db_path):
-                return {
-                    "total_evaluations": 0,
-                    "stage1_filter_rate_pct": 0.0,
-                    "total_cost_usd": 0.0,
-                    "avg_cost_per_eval_usd": 0.0,
-                    "avg_cost_per_llm_call_usd": 0.0,
-                    "max_cost_usd": 0.0,
-                    "p95_cost_usd": 0.0,
-                    "pct_under_target": 0.0,
-                    "total_errors": 0,
-                    "errors_by_stage": {},
-                    "total_input_tokens": 0,
-                    "total_output_tokens": 0,
-                    "total_payments_settled": 0,
-                    "total_revenue_usdc": 0.0,
-                    "net_profit_usd": 0.0,
-                }
+                return False
 
             if not self._initialized:
                 await self.initialize()
 
             if aiosqlite is None:
-                raise RuntimeError("aiosqlite is not available")
+                return False
 
-            async with aiosqlite.connect(self.db_path) as db:
+            now = datetime.now(timezone.utc).isoformat()
+            amt_usdc = float(amount_usdc or 0.0)
+            amt_atomic = int(round(amt_usdc * 1_000_000))
+
+            async with self._open_db() as db:
+                cursor = await db.execute(
+                    """
+                    INSERT OR IGNORE INTO payments (
+                        payment_id, created_at, payer_address, pay_to_address,
+                        amount_usdc, amount_atomic, network, asset, tx_hash,
+                        endpoint, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
+                    """,
+                    (
+                        str(payment_id),
+                        now,
+                        str(payer_address or ""),
+                        "",
+                        amt_usdc,
+                        amt_atomic,
+                        str(network or ""),
+                        "USDC",
+                        str(tx_hash or ""),
+                        str(endpoint or ""),
+                    ),
+                )
+                await db.commit()
+                return bool(cursor.rowcount and cursor.rowcount > 0)
+        except Exception as exc:
+            logger.warning(f"AgentStorage failed to reserve payment in {self.db_path}: {exc}")
+            return False
+
+    async def mark_payment_settled(
+        self,
+        payment_id: str,
+        tx_hash: str = "",
+        payer_address: str = "",
+        network: str = "",
+    ) -> bool:
+        """
+        Transitions a PENDING payment reservation to SETTLED.
+        Returns True if a matching PENDING row was updated.
+        """
+        if not payment_id:
+            return False
+        try:
+            if not is_valid_sqlite_path(self.db_path):
+                return False
+
+            if not self._initialized:
+                await self.initialize()
+
+            if aiosqlite is None:
+                return False
+
+            tx_val = str(tx_hash or "")
+            payer_val = str(payer_address or "")
+            network_val = str(network or "")
+
+            async with self._open_db() as db:
+                cursor = await db.execute(
+                    """
+                    UPDATE payments
+                    SET status = 'SETTLED',
+                        tx_hash = CASE WHEN ? != '' THEN ? ELSE tx_hash END,
+                        payer_address = CASE WHEN ? != '' THEN ? ELSE payer_address END,
+                        network = CASE WHEN ? != '' THEN ? ELSE network END
+                    WHERE payment_id = ? AND status = 'PENDING'
+                    """,
+                    (
+                        tx_val,
+                        tx_val,
+                        payer_val,
+                        payer_val,
+                        network_val,
+                        network_val,
+                        str(payment_id),
+                    ),
+                )
+                await db.commit()
+                return bool(cursor.rowcount and cursor.rowcount > 0)
+        except Exception as exc:
+            logger.warning(f"AgentStorage failed to mark payment settled in {self.db_path}: {exc}")
+            return False
+
+    async def release_payment_reservation(self, payment_id: str) -> bool:
+        """
+        Deletes a payment reservation ONLY where payment_id matches and status is 'PENDING'.
+        Never deletes SETTLED ledger rows.
+        """
+        if not payment_id:
+            return False
+        try:
+            if not is_valid_sqlite_path(self.db_path):
+                return False
+
+            if not self._initialized:
+                await self.initialize()
+
+            if aiosqlite is None:
+                return False
+
+            async with self._open_db() as db:
+                cursor = await db.execute(
+                    "DELETE FROM payments WHERE payment_id = ? AND status = 'PENDING'",
+                    (str(payment_id),),
+                )
+                await db.commit()
+                return bool(cursor.rowcount and cursor.rowcount > 0)
+        except Exception as exc:
+            logger.warning(f"AgentStorage failed to release payment reservation in {self.db_path}: {exc}")
+            return False
+
+    async def get_latest_evaluation_for_address(
+        self, chain_id: int, address: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves the latest evaluation for a given chain_id and address
+        (case-insensitive match in request_json) via an indexed chain_id query.
+        """
+        if not address or not isinstance(address, str):
+            return None
+        try:
+            if not is_valid_sqlite_path(self.db_path):
+                return None
+
+            if not self._initialized:
+                await self.initialize()
+
+            if aiosqlite is None:
+                return None
+
+            addr_lower = address.strip().lower()
+            if not addr_lower:
+                return None
+
+            chain_val = chain_id.value if hasattr(chain_id, "value") else int(chain_id)
+
+            async with self._open_db() as db:
+                db.row_factory = aiosqlite.Row
+                cursor = await db.execute(
+                    """
+                    SELECT id, created_at, rule_id, chain_id, source,
+                           stage1_passed, llm_invoked, decision, risk_score,
+                           latency_ms, status, request_json, response_json
+                    FROM evaluations
+                    WHERE chain_id = ?
+                      AND INSTR(LOWER(request_json), ?) > 0
+                    ORDER BY id DESC
+                    LIMIT 50
+                    """,
+                    (chain_val, addr_lower),
+                )
+                rows = await cursor.fetchall()
+
+            for r in rows:
+                row_dict = dict(r)
+                extracted = self._extract_address_from_request_json(row_dict.get("request_json"))
+                if extracted is not None:
+                    if extracted.strip().lower() == addr_lower:
+                        return row_dict
+                else:
+                    return row_dict
+            return None
+        except Exception as exc:
+            logger.warning(
+                f"AgentStorage failed to get latest evaluation for address from {self.db_path}: {exc}"
+            )
+            return None
+
+    async def prune_old_records(self, days: int = 90) -> Dict[str, int]:
+        """
+        Deletes evaluations and error_log rows older than the given number of days.
+        Never deletes payments ledger rows.
+        """
+        counts = {"evaluations_deleted": 0, "error_log_deleted": 0}
+        try:
+            if not is_valid_sqlite_path(self.db_path):
+                return counts
+
+            if not self._initialized:
+                await self.initialize()
+
+            if aiosqlite is None:
+                return counts
+
+            safe_days = max(0, int(days))
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).isoformat()
+
+            async with self._open_db() as db:
+                eval_cur = await db.execute(
+                    "DELETE FROM evaluations WHERE created_at < ?",
+                    (cutoff,),
+                )
+                err_cur = await db.execute(
+                    "DELETE FROM error_log WHERE created_at < ?",
+                    (cutoff,),
+                )
+                await db.commit()
+                counts["evaluations_deleted"] = max(0, int(eval_cur.rowcount or 0))
+                counts["error_log_deleted"] = max(0, int(err_cur.rowcount or 0))
+            return counts
+        except Exception as exc:
+            logger.warning(f"AgentStorage failed to prune old records in {self.db_path}: {exc}")
+            return {"evaluations_deleted": 0, "error_log_deleted": 0}
+
+    async def get_summary_metrics(self, target_price_usd: float = 0.01) -> Dict[str, Any]:
+        """
+        Aggregates operational metrics across all historical evaluations, error logs, and payments
+        using SQL aggregate queries.
+        """
+        try:
+            if not is_valid_sqlite_path(self.db_path):
+                return self._empty_summary_metrics(target_price_usd)
+
+            if not self._initialized:
+                await self.initialize()
+
+            if aiosqlite is None:
+                return self._empty_summary_metrics(target_price_usd)
+
+            async with self._open_db() as db:
                 db.row_factory = aiosqlite.Row
                 async with db.execute(
-                    "SELECT stage1_passed, llm_invoked, input_tokens, output_tokens, est_cost_usd FROM evaluations ORDER BY id ASC"
+                    """
+                    SELECT
+                        COUNT(*) AS total_evaluations,
+                        COALESCE(SUM(CASE WHEN llm_invoked = 0 THEN 1 ELSE 0 END), 0) AS stage1_halted_count,
+                        COALESCE(SUM(CASE WHEN llm_invoked = 1 THEN 1 ELSE 0 END), 0) AS llm_invoked_count,
+                        COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS total_input_tokens,
+                        COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS total_output_tokens,
+                        COALESCE(SUM(COALESCE(est_cost_usd, 0.0)), 0.0) AS total_cost_usd,
+                        COALESCE(AVG(COALESCE(est_cost_usd, 0.0)), 0.0) AS avg_cost_per_eval_usd,
+                        COALESCE(AVG(CASE WHEN llm_invoked = 1 THEN COALESCE(est_cost_usd, 0.0) END), 0.0) AS avg_cost_per_llm_call_usd,
+                        COALESCE(MAX(COALESCE(est_cost_usd, 0.0)), 0.0) AS max_cost_usd
+                    FROM evaluations
+                    """
                 ) as cursor:
-                    eval_rows = await cursor.fetchall()
+                    eval_agg = await cursor.fetchone()
+
+                total_evaluations = int(eval_agg["total_evaluations"] or 0) if eval_agg else 0
+                p95_cost_usd = 0.0
+                if total_evaluations > 0:
+                    p95_offset = min(int(0.95 * total_evaluations), total_evaluations - 1)
+                    async with db.execute(
+                        "SELECT COALESCE(est_cost_usd, 0.0) AS p95_cost FROM evaluations ORDER BY est_cost_usd ASC LIMIT 1 OFFSET ?",
+                        (p95_offset,),
+                    ) as cursor:
+                        p95_row = await cursor.fetchone()
+                        if p95_row is not None:
+                            p95_cost_usd = round(float(p95_row["p95_cost"] or 0.0), 8)
+
                 async with db.execute(
                     "SELECT stage, COUNT(*) as count FROM error_log GROUP BY stage"
                 ) as cursor:
@@ -769,42 +1101,31 @@ class AgentStorage:
                 ) as cursor:
                     pmt_row = await cursor.fetchone()
 
-            total_evaluations = len(eval_rows)
-            stage1_halted_count = sum(1 for r in eval_rows if r["llm_invoked"] == 0)
-            llm_invoked_count = sum(1 for r in eval_rows if r["llm_invoked"] == 1)
+            stage1_halted_count = int(eval_agg["stage1_halted_count"] or 0) if eval_agg else 0
+            llm_invoked_count = int(eval_agg["llm_invoked_count"] or 0) if eval_agg else 0
             stage1_filter_rate_pct = (
                 round((stage1_halted_count / total_evaluations) * 100.0, 2)
                 if total_evaluations > 0
                 else 0.0
             )
-
-            total_input_tokens = sum(int(r["input_tokens"] or 0) for r in eval_rows)
-            total_output_tokens = sum(int(r["output_tokens"] or 0) for r in eval_rows)
-            costs = [float(r["est_cost_usd"] or 0.0) for r in eval_rows]
-            total_cost_usd = round(sum(costs), 8)
+            total_input_tokens = int(eval_agg["total_input_tokens"] or 0) if eval_agg else 0
+            total_output_tokens = int(eval_agg["total_output_tokens"] or 0) if eval_agg else 0
+            total_cost_usd = round(float(eval_agg["total_cost_usd"] or 0.0), 8) if eval_agg else 0.0
             avg_cost_per_eval_usd = (
-                round(total_cost_usd / total_evaluations, 8) if total_evaluations > 0 else 0.0
+                round(float(eval_agg["avg_cost_per_eval_usd"] or 0.0), 8)
+                if total_evaluations > 0
+                else 0.0
             )
-
-            llm_costs = [
-                float(r["est_cost_usd"] or 0.0)
-                for r in eval_rows
-                if r["llm_invoked"] == 1
-            ]
             avg_cost_per_llm_call_usd = (
-                round(sum(llm_costs) / len(llm_costs), 8) if llm_costs else 0.0
+                round(float(eval_agg["avg_cost_per_llm_call_usd"] or 0.0), 8)
+                if llm_invoked_count > 0
+                else 0.0
             )
-
-            if costs:
-                sorted_costs = sorted(costs)
-                max_cost_usd = round(sorted_costs[-1], 8)
-                p95_index = int(0.95 * len(sorted_costs))
-                if p95_index >= len(sorted_costs):
-                    p95_index = len(sorted_costs) - 1
-                p95_cost_usd = round(sorted_costs[p95_index], 8)
-            else:
-                max_cost_usd = 0.0
-                p95_cost_usd = 0.0
+            max_cost_usd = (
+                round(float(eval_agg["max_cost_usd"] or 0.0), 8)
+                if total_evaluations > 0
+                else 0.0
+            )
 
             price_covers_max_cost = (
                 bool(target_price_usd > max_cost_usd) if total_evaluations > 0 else True
@@ -821,7 +1142,7 @@ class AgentStorage:
                 "total_evaluations": total_evaluations,
                 "stage1_halted_count": stage1_halted_count,
                 "stage1_filter_rate_pct": stage1_filter_rate_pct,
-                "stage1_Filter_rate_pct": stage1_filter_rate_pct,
+                "stage1_Filter_rate_pct": stage1_filter_rate_pct,  # deprecated alias for backwards compatibility
                 "llm_invoked_count": llm_invoked_count,
                 "total_input_tokens": total_input_tokens,
                 "total_output_tokens": total_output_tokens,
@@ -840,24 +1161,4 @@ class AgentStorage:
             }
         except Exception as exc:
             logger.warning(f"Error querying summary metrics from {self.db_path}: {exc}")
-            return {
-                "total_evaluations": 0,
-                "stage1_halted_count": 0,
-                "stage1_filter_rate_pct": 0.0,
-                "stage1_Filter_rate_pct": 0.0,
-                "llm_invoked_count": 0,
-                "total_input_tokens": 0,
-                "total_output_tokens": 0,
-                "total_cost_usd": 0.0,
-                "avg_cost_per_eval_usd": 0.0,
-                "avg_cost_per_llm_call_usd": 0.0,
-                "max_cost_usd": 0.0,
-                "p95_cost_usd": 0.0,
-                "target_price_usd": float(target_price_usd),
-                "price_covers_max_cost": True,
-                "errors_by_stage": {},
-                "total_errors": 0,
-                "total_payments_settled": 0,
-                "total_revenue_usdc": 0.0,
-                "net_profit_usd": 0.0,
-            }
+            return self._empty_summary_metrics(target_price_usd)

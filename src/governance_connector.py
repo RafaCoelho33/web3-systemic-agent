@@ -247,10 +247,12 @@ class SnapshotGovernanceConnector:
         graphql_url: Optional[str] = None,
         default_chain_id: ChainId = ChainId.BASE_SEPOLIA,
         timeout: float = 8.0,
+        client: Optional[httpx.AsyncClient] = None,
     ):
         self.graphql_url = graphql_url or self.SNAPSHOT_GRAPHQL_URL
         self.default_chain_id = default_chain_id
         self.timeout = timeout
+        self.client = client
 
     async def fetch_proposals(
         self,
@@ -281,11 +283,17 @@ class SnapshotGovernanceConnector:
         """
         variables = {"limit": limit, "spaces": target_spaces}
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(
+            if self.client is not None:
+                resp = await self.client.post(
                     self.graphql_url,
                     json={"query": query, "variables": variables},
                 )
+            else:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    resp = await client.post(
+                        self.graphql_url,
+                        json={"query": query, "variables": variables},
+                    )
             if resp.status_code != 200:
                 if use_curated_fallback:
                     logger.warning(
@@ -539,10 +547,15 @@ class WebhookAlertDispatcher:
             r for r in reports
             if ALERT_SEVERITY_ORDER.get(r.alert_level, 0) >= min_order
         ]
-        sent_count = 0
-        for r in matching_reports:
-            success = await self.dispatch_alert(r)
-            if success:
-                sent_count += 1
-        return sent_count
+        if not matching_reports:
+            return 0
+
+        sem = asyncio.Semaphore(5)
+
+        async def _send_one(report: GovernanceAuditReport) -> bool:
+            async with sem:
+                return await self.dispatch_alert(report)
+
+        results = await asyncio.gather(*(_send_one(r) for r in matching_reports))
+        return sum(1 for ok in results if ok)
 

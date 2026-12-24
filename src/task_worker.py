@@ -11,7 +11,7 @@ import os
 import sys
 import time
 import traceback
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Callable
 import uuid
 from pydantic import BaseModel, Field
 
@@ -66,6 +66,7 @@ class JobStore:
         self,
         ttl_seconds: Optional[float] = None,
         max_jobs: Optional[int] = None,
+        on_evict: Optional[Callable[[JobRecord], None]] = None,
     ):
         self.ttl_seconds = float(
             ttl_seconds
@@ -80,6 +81,26 @@ class JobStore:
         self._jobs: Dict[str, JobRecord] = {}
         self._job_created_at: Dict[str, float] = {}
         self._job_updated_at: Dict[str, float] = {}
+        self._eviction_callbacks: List[Callable[[JobRecord], None]] = []
+        if on_evict is not None:
+            self._eviction_callbacks.append(on_evict)
+
+    def register_eviction_callback(self, callback: Callable[[JobRecord], None]) -> None:
+        """Registers a callback invoked whenever a job is evicted from the store."""
+        if callback not in self._eviction_callbacks:
+            self._eviction_callbacks.append(callback)
+
+    def _evict_job_record(self, jid: str) -> Optional[JobRecord]:
+        job = self._jobs.pop(jid, None)
+        self._job_created_at.pop(jid, None)
+        self._job_updated_at.pop(jid, None)
+        if job is not None:
+            for cb in list(self._eviction_callbacks):
+                try:
+                    cb(job)
+                except Exception as exc:
+                    logger.debug(f"Eviction callback error for job '{jid}': {exc}")
+        return job
 
     def cleanup_expired(self, now: Optional[float] = None) -> int:
         """
@@ -96,9 +117,7 @@ class JobStore:
                     expired_ids.append(jid)
 
         for jid in expired_ids:
-            self._jobs.pop(jid, None)
-            self._job_created_at.pop(jid, None)
-            self._job_updated_at.pop(jid, None)
+            self._evict_job_record(jid)
 
         return len(expired_ids)
 
@@ -108,7 +127,7 @@ class JobStore:
         self.cleanup_expired()
 
         # Enforce bounded capacity
-        while len(self._jobs) >= self.max_jobs:
+        while self.max_jobs > 0 and len(self._jobs) >= self.max_jobs and self._jobs:
             terminal_states = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
             terminal_jids = [
                 jid for jid, j in self._jobs.items() if j.status in terminal_states
@@ -118,17 +137,23 @@ class JobStore:
                 oldest_term_jid = min(
                     terminal_jids, key=lambda j: self._job_created_at.get(j, 0.0)
                 )
-                self._jobs.pop(oldest_term_jid, None)
-                self._job_created_at.pop(oldest_term_jid, None)
-                self._job_updated_at.pop(oldest_term_jid, None)
+                self._evict_job_record(oldest_term_jid)
             else:
-                # Evict oldest job overall (FIFO)
-                oldest_jid = min(
-                    self._jobs.keys(), key=lambda j: self._job_created_at.get(j, 0.0)
-                )
-                self._jobs.pop(oldest_jid, None)
-                self._job_created_at.pop(oldest_jid, None)
-                self._job_updated_at.pop(oldest_jid, None)
+                queued_jids = [
+                    jid for jid, j in self._jobs.items() if j.status == JobStatus.QUEUED
+                ]
+                if queued_jids:
+                    # Prefer evicting oldest queued job before disrupting running PROCESSING jobs
+                    oldest_queued_jid = min(
+                        queued_jids, key=lambda j: self._job_created_at.get(j, 0.0)
+                    )
+                    self._evict_job_record(oldest_queued_jid)
+                else:
+                    # Evict oldest job overall (FIFO)
+                    oldest_jid = min(
+                        self._jobs.keys(), key=lambda j: self._job_created_at.get(j, 0.0)
+                    )
+                    self._evict_job_record(oldest_jid)
 
         jid = job_id or str(uuid.uuid4())
         now_dt = datetime.now(timezone.utc).isoformat()
@@ -210,8 +235,43 @@ class AgentWorkerPool:
         )
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self._worker_tasks: List[asyncio.Task] = []
+        self._active_tasks: Dict[str, asyncio.Task] = {}
         self._started = False
         self._running = False
+        if hasattr(self.job_store, "register_eviction_callback"):
+            self.job_store.register_eviction_callback(self._handle_job_evicted)
+
+    def _remove_from_queue(self, job_id: str) -> bool:
+        """Removes a pending job_id from the internal queue and reconciles unfinished task count."""
+        raw_queue = getattr(self.queue, "_queue", None)
+        if raw_queue is None:
+            return False
+        removed = False
+        while job_id in raw_queue:
+            raw_queue.remove(job_id)
+            try:
+                self.queue.task_done()
+            except ValueError:
+                pass
+            removed = True
+        return removed
+
+    def _handle_job_evicted(self, evicted_job: JobRecord) -> None:
+        """Cleans up queued IDs and active tasks when a job is evicted due to store capacity."""
+        self._remove_from_queue(evicted_job.job_id)
+        active_task = self._active_tasks.get(evicted_job.job_id)
+        if active_task is not None and not active_task.done():
+            active_task.cancel()
+
+    def _purge_stale_queued_ids(self) -> None:
+        """Removes any queued job IDs that are no longer present in job_store."""
+        raw_queue = getattr(self.queue, "_queue", None)
+        jobs_map = getattr(self.job_store, "_jobs", None)
+        if raw_queue is None or jobs_map is None:
+            return
+        stale_ids = [jid for jid in list(raw_queue) if jid not in jobs_map]
+        for jid in stale_ids:
+            self._remove_from_queue(jid)
 
     def start(self) -> None:
         """
@@ -233,6 +293,7 @@ class AgentWorkerPool:
         if not self._started:
             self.start()
         job = self.job_store.create_job(payload=payload)
+        self._purge_stale_queued_ids()
         self.queue.put_nowait(job.job_id)
         return job.job_id
 
@@ -244,19 +305,28 @@ class AgentWorkerPool:
 
     def cancel_job(self, job_id: str) -> bool:
         """
-        Marks an enqueued or active job as CANCELLED.
+        Marks an enqueued or active job as CANCELLED and cancels any running task.
         """
-        return self.job_store.cancel_job(job_id)
+        cancelled = self.job_store.cancel_job(job_id)
+        if cancelled:
+            active_task = self._active_tasks.get(job_id)
+            if active_task is not None and not active_task.done():
+                active_task.cancel()
+        return cancelled
 
     async def shutdown(self) -> None:
         """
         Asynchronously stops workers and cleanly drains worker coroutines.
         """
         self._running = False
+        for task in list(self._active_tasks.values()):
+            if not task.done():
+                task.cancel()
         for task in self._worker_tasks:
             task.cancel()
         if self._worker_tasks:
             await asyncio.gather(*self._worker_tasks, return_exceptions=True)
+        self._active_tasks.clear()
         self._worker_tasks.clear()
         self._started = False
 
@@ -265,10 +335,25 @@ class AgentWorkerPool:
         Synchronously cancels background worker tasks.
         """
         self._running = False
+        for task in list(self._active_tasks.values()):
+            if not task.done():
+                task.cancel()
         for task in self._worker_tasks:
             task.cancel()
+        self._active_tasks.clear()
         self._worker_tasks.clear()
         self._started = False
+
+    def _is_worker_cancelled(self) -> bool:
+        """Returns True if the current worker task is being cancelled or the pool is stopping."""
+        if not self._running:
+            return True
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            cancelling = getattr(cur_task, "cancelling", None)
+            if callable(cancelling):
+                return cancelling() > 0
+        return False
 
     async def _worker_loop(self) -> None:
         while self._running:
@@ -291,10 +376,15 @@ class AgentWorkerPool:
                 # Transition to PROCESSING
                 self.job_store.update_job(job_id, status=JobStatus.PROCESSING)
 
-                try:
-                    result = await self.engine.process_rule(
+                exec_task = asyncio.create_task(
+                    self.engine.process_rule(
                         job.payload, source="worker", job_id=job_id
                     )
+                )
+                self._active_tasks[job_id] = exec_task
+
+                try:
+                    result = await exec_task
                     # Check if cancelled while processing was running
                     current_job = self.job_store.get_job(job_id)
                     if current_job and current_job.status == JobStatus.CANCELLED:
@@ -303,6 +393,16 @@ class AgentWorkerPool:
                         self.job_store.update_job(
                             job_id, status=JobStatus.COMPLETED, result=result
                         )
+                except asyncio.CancelledError:
+                    current_job = self.job_store.get_job(job_id)
+                    if self._is_worker_cancelled():
+                        if current_job and current_job.status == JobStatus.PROCESSING:
+                            self.job_store.update_job(job_id, status=JobStatus.CANCELLED)
+                        raise
+                    if current_job and current_job.status == JobStatus.CANCELLED:
+                        logger.info(f"Job '{job_id}' execution cancelled.")
+                    elif current_job and current_job.status != JobStatus.CANCELLED:
+                        self.job_store.update_job(job_id, status=JobStatus.CANCELLED)
                 except Exception as exc:
                     logger.exception(f"Exception during worker execution for job '{job_id}': {exc}")
                     self.job_store.update_job(
@@ -321,5 +421,9 @@ class AgentWorkerPool:
                             )
                         except Exception:
                             pass
+                finally:
+                    if not exec_task.done() and self._is_worker_cancelled():
+                        exec_task.cancel()
+                    self._active_tasks.pop(job_id, None)
             finally:
                 self.queue.task_done()
