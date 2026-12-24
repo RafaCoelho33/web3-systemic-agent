@@ -20,9 +20,8 @@ RUN useradd -u 1000 -m -s /bin/bash appuser && \
     mkdir -p /app/data && \
     chown -R appuser:appuser /app
 
-# Copy application source code and adjust ownership
+# Copy application source code with appuser ownership
 COPY --chown=appuser:appuser . /app
-RUN chown -R appuser:appuser /app
 
 # Switch to non-privileged user for security
 USER appuser

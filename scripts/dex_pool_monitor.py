@@ -43,7 +43,6 @@ import re
 import sys
 import time
 from typing import Dict, Any, Optional, List, Tuple, Union
-from unittest.mock import AsyncMock, MagicMock
 
 # Guarded dotenv loading: skipped during pytest execution or if python-dotenv not installed
 if "pytest" not in sys.modules:
@@ -1188,6 +1187,8 @@ async def get_latest_block_number(w3: Any) -> int:
 
 def create_mock_w3(mock_pools: Optional[List[Dict[str, Any]]] = None) -> Any:
     """Creates a mock AsyncWeb3 connection preloaded with synthetic event logs."""
+    from unittest.mock import AsyncMock, MagicMock
+
     pools = mock_pools if mock_pools is not None else get_curated_mock_pools()
     mock_w3 = MagicMock()
     mock_w3.is_connected = AsyncMock(return_value=True)

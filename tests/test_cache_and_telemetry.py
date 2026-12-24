@@ -35,7 +35,7 @@ from web3 import Web3
 _CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT_DIR = (
     os.path.abspath(os.path.join(_CURRENT_DIR, ".."))
-    if os.path.basename(_CURRENT_DIR) == "src"
+    if os.path.basename(_CURRENT_DIR) in ("src", "tests")
     else _CURRENT_DIR
 )
 _SRC_DIR = os.path.join(_ROOT_DIR, "src")

@@ -46,4 +46,5 @@ web3-systemic-agent-mcp = "src.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src*", "scripts*"]
+include = ["src*"]
+exclude = ["scripts*", "tests*", "test_*"]

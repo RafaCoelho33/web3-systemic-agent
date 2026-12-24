@@ -1,0 +1,102 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Run pytest suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pytest-asyncio pyyaml
+
+      - name: Run unit and API tests
+        run: |
+          pytest --ignore=tests/test_integration_sepolia.py -q --tb=short
+
+  docker-smoke:
+    name: Docker build & x402 discovery smoke test
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build Docker image
+        run: |
+          docker build -t web3-agent:ci .
+
+      - name: Run container
+        run: |
+          docker run -d \
+            --name web3-agent-ci \
+            -p 127.0.0.1:8000:8000 \
+            -e X402_ENABLED=true \
+            -e PUBLIC_EVALUATE_ONLY=true \
+            -e X402_NETWORK=eip155:8453 \
+            -e PAY_TO_ADDRESS=0xC079bfeA2A72e4e94755a02f94CA7d221dc44f61 \
+            -e CONTACT_EMAIL=ci@example.com \
+            -e ENABLE_BACKGROUND_SCANNER=false \
+            web3-agent:ci
+
+      - name: Wait for /health endpoint
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health; then
+              echo ""
+              echo "Container is healthy."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Container failed health check within timeout:"
+          docker logs web3-agent-ci || true
+          exit 1
+
+      - name: Run @agentcash/discovery smoke check
+        run: |
+          npx -y @agentcash/discovery@latest discover "http://127.0.0.1:8000"
+
+      - name: Clean up container
+        if: always()
+        run: |
+          docker rm -f web3-agent-ci || true
+
+  deploy-render:
+    name: Trigger Render deploy hook
+    needs: [test, docker-smoke]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Trigger Render deploy hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "Notice: RENDER_DEPLOY_HOOK_URL secret is empty; skipping Render deploy."
+            exit 0
+          fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"

@@ -30,7 +30,6 @@ import re
 import sys
 import time
 from typing import Dict, Any, Optional, List, Tuple, Union
-from unittest.mock import AsyncMock, MagicMock
 
 # Guarded dotenv loading: skipped during pytest execution or if python-dotenv not installed
 if "pytest" not in sys.modules:
