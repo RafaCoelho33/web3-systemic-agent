@@ -71,6 +71,13 @@ _ORIGINAL_ASYNC_WEB3 = AsyncWeb3
 try:
     from src.chain_inspector import ChainInspector
     from src.engine import ConditionAgentEngine
+    from src.evm_utils import (
+        HONEYPOT_SELECTORS,
+        analyze_bytecode_honeypot,
+        extract_selectors_from_bytecode,
+        get_latest_block_number,
+        is_high_risk_signature,
+    )
     from src.governance_connector import (
         GovernanceAuditReport,
         GovernanceProposal,
@@ -90,6 +97,13 @@ try:
 except ImportError:
     from chain_inspector import ChainInspector
     from engine import ConditionAgentEngine
+    from evm_utils import (
+        HONEYPOT_SELECTORS,
+        analyze_bytecode_honeypot,
+        extract_selectors_from_bytecode,
+        get_latest_block_number,
+        is_high_risk_signature,
+    )
     from governance_connector import (
         GovernanceAuditReport,
         GovernanceProposal,
@@ -110,16 +124,11 @@ except ImportError:
 from scripts.block_contract_scanner import (
     audit_discovered_contracts,
     create_mock_w3 as create_mock_block_w3,
-    extract_selectors_from_bytecode,
-    is_high_risk_signature,
     scan_recent_blocks,
 )
 from scripts.dex_pool_monitor import (
-    HONEYPOT_SELECTORS,
-    analyze_bytecode_honeypot,
     audit_discovered_pools,
     get_curated_mock_pools,
-    get_latest_block_number,
     scan_pool_events,
 )
 

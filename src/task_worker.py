@@ -5,7 +5,6 @@ Manages background job queues, decoupled execution workers, and state transition
 
 import asyncio
 from datetime import datetime, timezone
-from enum import Enum
 import logging
 import os
 import sys
@@ -24,11 +23,11 @@ for _p in (_ROOT_DIR, _SRC_DIR):
         sys.path.insert(0, _p)
 
 try:
-    from src.schemas import ConditionRulePayload, FinalAgentResponse
+    from src.schemas import ConditionRulePayload, FinalAgentResponse, JobStatus
     from src.engine import ConditionAgentEngine
     from src.storage import AgentStorage
 except ImportError:
-    from schemas import ConditionRulePayload, FinalAgentResponse
+    from schemas import ConditionRulePayload, FinalAgentResponse, JobStatus
     from engine import ConditionAgentEngine
     from storage import AgentStorage
 
@@ -36,14 +35,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_JOB_TTL_SECONDS = 3600
 DEFAULT_MAX_JOBS = 10000
-
-
-class JobStatus(str, Enum):
-    QUEUED = "QUEUED"
-    PROCESSING = "PROCESSING"
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-    CANCELLED = "CANCELLED"
 
 
 class JobRecord(BaseModel):
